@@ -3,8 +3,8 @@
 	import { toast } from 'svelte-sonner';
 	import {
 		api, diagnostics, startMapping, drive, toggle, setVolume,
-		mapVector, floors as getFloors, selectFloor, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
-		type RobotState, type MapMeta, type Diagnostics, type Floor
+		mapVector, floors as getFloors, selectFloor, renameFloor, deleteFloor, restoreFloor, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
+		type RobotState, type MapMeta, type Diagnostics, type Floor, type HiddenFloor, type FloorChange
 	} from '$lib/api';
 	import { area, dur } from '$lib/format';
 	import { materialize, rise } from '$lib/transitions';
@@ -44,14 +44,42 @@
 	let floorList = $state<Floor[]>([]);
 	let floorId = $state<number | null>(null);
 	let activeFloor = $state<number | null>(null);
+	let hiddenFloors = $state<HiddenFloor[]>([]);
 	const activeFloorName = $derived(floorList.find((f) => f.id === activeFloor)?.name ?? null);
 	async function loadFloors() {
-		try { const f = await getFloors(); floorList = f.floors ?? []; floorId = f.selected; activeFloor = f.active; } catch {}
+		try {
+			const f = await getFloors();
+			floorList = f.floors ?? []; floorId = f.selected; activeFloor = f.active; hiddenFloors = f.hidden ?? [];
+		} catch {}
 	}
-	async function doSaveOverlays(zones: any[], walls: any[]) {
-		if (floorId == null) return false;
+	// Rename and delete go to the Tuya cloud; when it refuses, the change only holds in this app
+	async function doRenameFloor(id: number, name: string) {
+		const r = await renameFloor(id, name).catch(() => ({ ok: false, error: 'backend unreachable' }) as FloorChange);
+		if (!r.ok) toast.error(r.error ?? 'Not renamed');
+		else if (r.local) toast.warning(`Renamed here only: the cloud refused (${r.cloud_error})`, { duration: 12000 });
+		else toast.success('Map renamed in the cloud');
+		await loadFloors();
+		await reloadVector(true);
+		return !!r.ok;
+	}
+	async function doDeleteFloor(id: number) {
+		const r = await deleteFloor(id).catch(() => ({ ok: false, error: 'backend unreachable' }) as FloorChange);
+		if (!r.ok) toast.error(r.error ?? 'Not deleted');
+		else if (r.local) toast.warning(`Hidden here only: the cloud refused to delete it (${r.cloud_error}). A backup is in ${r.backup}`, { duration: 12000 });
+		else toast.success(`Map deleted from the cloud. ${r.files ? `A backup is in ${r.backup}.` : 'The cloud held no files for it, so there was nothing to back up.'} The robot keeps its own copy, which can show up again after its next upload.`, { duration: 12000 });
+		await loadFloors();
+		await reloadVector(true);
+		return !!r.ok;
+	}
+	async function doRestoreFloor(id: number) {
+		const r = await restoreFloor(id).catch(() => ({ ok: false, error: 'backend unreachable' }) as FloorChange);
+		if (!r.ok) toast.error(r.error ?? 'Not restored'); else toast('Map shown again');
+		await loadFloors();
+	}
+	async function doSaveOverlays(zones: any[], walls: any[], floor: number | null) {
+		if (floor == null) return false;
 		toast('Sending zones to the robot…');
-		const r = await saveOverlays(floorId, zones, walls).catch(() => ({ ok: false, error: 'backend unreachable' }));
+		const r = await saveOverlays(floor, zones, walls).catch(() => ({ ok: false, error: 'backend unreachable' }));
 		if (r.ok) toast.success('The robot confirmed the new zones'); else toast.error(r.error ?? 'Not saved');
 		await reloadVector(true);
 		return r.ok;
@@ -296,6 +324,7 @@
 						</button>
 					</div>
 					<MapView {vec} bind:selected floors={floorList} {floorId} onfloor={switchFloor}
+						{hiddenFloors} onrenamefloor={doRenameFloor} ondeletefloor={doDeleteFloor} onrestorefloor={doRestoreFloor}
 						{activeFloorName} onsaveoverlays={doSaveOverlays} onsuggestion={doSuggestion}
 						onrename={ctxRename} onmerge={ctxMerge} onunmerge={doUnmerge}
 						onsplit={ctxSplit} onunsplit={ctxUnsplit} oncleanroom={ctxCleanRoom} />

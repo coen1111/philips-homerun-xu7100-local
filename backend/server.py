@@ -482,26 +482,55 @@ def _active_floor():
     except Exception:
         pass
     live = controller.live_overlays()
-    key = json.dumps([live.get("zones"), live.get("walls")])
+    from stored_map import overlay_key
+    key = overlay_key(live)
     if key != _active_cache["key"] or time.time() - _active_cache["ts"] > 600:
         from stored_map import active_floor
         _active_cache.update(ts=time.time(), key=key, floor=active_floor(live))
     return _active_cache["floor"]
 
 
+OVERLAY_SETTLE_S = 1.5   # the robot's answer to a zones/walls query reaches us within a second or two
+
+
+def _fresh_active_floor():
+    """The floor the robot is on, not from the caches: asks the robot for its zones
+    and walls first. For what cannot be taken back (zones on the wrong map, a delete)."""
+    try:
+        controller.query_overlays()
+        time.sleep(OVERLAY_SETTLE_S)
+    except Exception:
+        pass
+    _active_cache.update(key=None)
+    return _active_floor()
+
+
 @app.get("/api/floors")
 def api_floors():
-    """Stored maps, one per floor, and which one the map views show."""
+    """Stored maps, one per floor, and which one the map views show. `hidden` lists
+    floors that could only be hidden here (see /api/floors/delete)."""
     try:
-        from stored_map import floors, selected_floor
+        from stored_map import floors, hidden_floors, selected_floor
         fl = floors()
         sel = selected_floor()
         if sel not in {f["id"] for f in fl}:
             sel = max(fl, key=lambda f: f.get("time") or 0)["id"] if fl else None
         act = _active_floor()
-        return jsonify({"ok": True, "floors": fl, "selected": sel, "active": act["id"] if act else None})
+        return jsonify({"ok": True, "floors": fl, "selected": sel, "active": act["id"] if act else None,
+                        "hidden": [{"id": f["id"], "name": f["name"]} for f in hidden_floors()]})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+
+def _forget_map_views():
+    """Drop what was built from the old floor list."""
+    from stored_map import invalidate_floors
+    invalidate_floors()
+    _vec_cache.update(ts=0, data=None)
+    _map_cache.update(ts=0)
+    _active_cache.update(key=None)
+    import map_render
+    map_render._cache.update(ts=0.0, png=None)
 
 
 @app.post("/api/floors/select")
@@ -510,20 +539,177 @@ def api_floors_select():
     try:
         from stored_map import select_floor
         select_floor((request.json or {})["id"])
-        _vec_cache.update(ts=0, data=None)
-        _map_cache.update(ts=0)
-        import map_render
-        map_render._cache.update(ts=0.0, png=None)
+        _forget_map_views()
         return jsonify({"ok": True})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 400
 
 
-@app.get("/api/overlays")
-def api_overlays():
-    """The robot's live no-go zones and virtual walls (command coordinates)."""
-    act = _active_floor()
-    return jsonify({"ok": True, **controller.live_overlays(), "active_floor": act["id"] if act else None})
+ACTIVE_STATES = ("cleaning", "returning", "paused")
+
+
+class RobotBusy(Exception):
+    """The robot runs a job: nothing that changes its maps or zones now."""
+
+
+def _json_object():
+    """The request's JSON body when it is an object, else {}."""
+    b = request.get_json(silent=True)
+    return b if isinstance(b, dict) else {}
+
+
+def _idle_robot():
+    """Context manager for a change that must not meet a starting job: holds the
+    job lock, and raises RobotBusy when a job runs."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def guard():
+        with controller.job_lock:
+            if controller.state()["state"] in ACTIVE_STATES:
+                raise RobotBusy("the robot is busy; change maps while it is docked or idle")
+            yield
+    return guard()
+
+
+@app.post("/api/floors/rename")
+def api_floors_rename():
+    """Rename a map: body {"id": record id, "name": "..."}. Done in the Tuya cloud (the Smart
+    Life app shows it too); when the cloud refuses, kept in this app only ("local": true)."""
+    b = _json_object()
+    from stored_map import rename_floor
+    try:
+        res = rename_floor(b.get("id"), b.get("name"))
+    except KeyError:
+        return jsonify({"ok": False, "error": "unknown map"}), 404
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 502
+    _forget_map_views()
+    return jsonify(res)
+
+
+@app.post("/api/floors/delete")
+def api_floors_delete():
+    """Delete a map: body {"id": record id, "confirm": true}. Its files are saved under
+    maps/deleted/ first. Deleted in the Tuya cloud; when the cloud refuses, the map is
+    only hidden in this app ("local": true). Refused for the map the robot is on, when
+    the app cannot tell which map that is, for the last map, and while a job runs."""
+    b = _json_object()
+    if b.get("confirm") is not True:
+        return jsonify({"ok": False, "error": "confirm the delete"}), 400
+    from stored_map import delete_floor, floors, invalidate_floors
+    try:
+        invalidate_floors()
+        fl = floors()
+        if all(f["id"] != b.get("id") for f in fl):
+            return jsonify({"ok": False, "error": "unknown map"}), 404
+        if len(fl) < 2:
+            return jsonify({"ok": False, "error": "this is the only map"}), 409
+        # not from the caches: this is about to be irreversible
+        act = _fresh_active_floor()
+        if act is None:
+            return jsonify({"ok": False, "error": "the app cannot tell which map the robot is on right now "
+                            "(it is off, or several maps look alike); try again when it is docked"}), 409
+        if act["id"] == b.get("id"):
+            return jsonify({"ok": False, "error": "the robot is on this map; it can only be deleted while "
+                            "the robot is on another floor"}), 409
+        res = delete_floor(b["id"], guard=_idle_robot())
+    except RobotBusy as e:
+        return jsonify({"ok": False, "error": str(e)}), 409
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"{type(e).__name__}: {e}"}), 502
+    _forget_map_views()
+    return jsonify(res)
+
+
+@app.post("/api/floors/restore")
+def api_floors_restore():
+    """Show a map again that was only hidden here: body {"id": record id}."""
+    from stored_map import restore_floor
+    try:
+        restore_floor(_json_object().get("id"))
+    except KeyError:
+        return jsonify({"ok": False, "error": "unknown map"}), 404
+    _forget_map_views()
+    return jsonify({"ok": True})
+
+
+MAX_ZONE_CORNERS = 12   # a round shape is drawn with 12; a rectangle has 4
+MIN_WALL_PX = 2
+
+
+def _crosses(p1, p2, p3, p4):
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    return cross(p3, p4, p1) * cross(p3, p4, p2) < 0 and cross(p1, p2, p3) * cross(p1, p2, p4) < 0
+
+
+def _self_intersecting(px):
+    n = len(px)
+    return any(_crosses(px[i], px[(i + 1) % n], px[j], px[(j + 1) % n])
+               for i in range(n) for j in range(i + 2, n) if not (i == 0 and j == n - 1))
+
+
+def _parse_overlays(b, hdr):
+    """The zones and walls of a POST /api/overlays body, in command coordinates.
+    ValueError says what is wrong. Only zones/walls that are present are returned."""
+    import frames
+    from stored_map import px_to_cmd
+    lim_x, lim_y = hdr["width"] + 2, hdr["height"] + 2
+    bad_form = ValueError("the zones or walls are not in the expected form")
+
+    def num(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise bad_form
+        return float(v)
+
+    def point(x, y):
+        if not (-2 <= x <= lim_x and -2 <= y <= lim_y):   # also false for NaN
+            raise ValueError("a point lies outside the map")
+        return px_to_cmd(hdr, x, y)
+
+    def area(px):   # shoelace, in pixels squared
+        n = len(px)
+        return abs(sum(px[i][0] * px[(i + 1) % n][1] - px[(i + 1) % n][0] * px[i][1] for i in range(n))) / 2
+
+    if "zones" not in b and "walls" not in b:
+        raise ValueError("send zones and/or walls")
+    zones = walls = None
+    try:
+        if "zones" in b:
+            zones = []
+            for z in b["zones"]:
+                px = [[num(p[0]), num(p[1])] for p in z["px"]]
+                if not 3 <= len(px) <= MAX_ZONE_CORNERS:
+                    raise ValueError(f"a zone has 3 to {MAX_ZONE_CORNERS} corners")
+                if _self_intersecting(px):
+                    raise ValueError("a zone's outline crosses itself")
+                if area(px) < 4:
+                    raise ValueError("a zone is too small")
+                zones.append({"mode": 2 if num(z.get("mode", 0)) == 2 else 0,
+                              "cmd": [point(x, y) for x, y in px]})
+        if "walls" in b:
+            walls = []
+            for w in b["walls"]:
+                if len(w["px"]) != 4:
+                    raise bad_form
+                x1, y1, x2, y2 = (num(v) for v in w["px"])
+                if ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 < MIN_WALL_PX:
+                    raise ValueError("a wall is too short")
+                walls.append({"cmd": [point(x1, y1), point(x2, y2)]})
+    except (KeyError, TypeError, IndexError, AttributeError):
+        raise bad_form from None
+    for name, items, encode in (("zones", zones, frames.encode_zones), ("walls", walls, frames.encode_walls)):
+        if items is None:
+            continue
+        if any(not -32768 <= v <= 32767 for item in items for p in item["cmd"] for v in p):
+            raise ValueError("a point lies outside the map")
+        if len(encode(items)) + 1 > 255:   # the frame has one length byte
+            raise ValueError(f"too many {name} for the robot: remove some or use fewer corners "
+                             "(a rectangle has 4, a round shape 12)")
+    return zones, walls
 
 
 @app.post("/api/overlays")
@@ -531,31 +717,43 @@ def api_overlays_set():
     """Replace the robot's no-go zones and/or virtual walls on the floor it is on.
 
     body: {"floor": id, "zones": [{"mode": 0|2, "px": [[x, y], ...]}], "walls": [{"px": [x1, y1, x2, y2]}]}
-    Pixel coordinates of that floor's map. Refused while a job runs or when the
-    robot is on another floor (it only accepts zones for the map it has loaded)."""
-    b = request.json or {}
-    from stored_map import floors, floor_map_bytes, parse_header, px_to_cmd, invalidate_floors
-    act = _active_floor()
+    Pixel coordinates of that floor's map; a zone has 3 to 12 corners. Refused while a
+    job runs or when the robot is on another floor (it only accepts zones for the map
+    it has loaded): the robot is asked for its zones first, so a floor that was only
+    cached cannot be written to."""
+    b = _json_object()
+    from stored_map import floors, floor_map_bytes, parse_header, invalidate_floors, pin_active_floor
+    act = _fresh_active_floor()
     if not act or act["id"] != b.get("floor"):
         return jsonify({"ok": False, "error": "the robot is not on this floor; edit the floor it is on"}), 409
-    fl = next(f for f in floors() if f["id"] == act["id"])
-    hdr = parse_header(floor_map_bytes(fl))
-    zones = walls = None
-    if "zones" in b:
-        zones = [{"mode": 2 if int(z.get("mode", 0)) == 2 else 0,
-                  "cmd": [px_to_cmd(hdr, x, y) for x, y in z["px"]]} for z in b["zones"]]
-    if "walls" in b:
-        walls = [{"cmd": [px_to_cmd(hdr, w["px"][0], w["px"][1]), px_to_cmd(hdr, w["px"][2], w["px"][3])]}
-                 for w in b["walls"]]
+    try:
+        fl = next(f for f in floors() if f["id"] == act["id"])
+        hdr = parse_header(floor_map_bytes(fl))
+    except Exception:
+        return jsonify({"ok": False, "error": "the map of this floor is not available; try again"}), 502
+    try:
+        zones, walls = _parse_overlays(b, hdr)
+    except ValueError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
     # check and write under the job lock: no job can start in between
-    with controller.job_lock:
-        if controller.state()["state"] in ("cleaning", "returning", "paused"):
-            return jsonify({"ok": False, "error": "the robot is busy; edit zones while it is docked or idle"}), 409
-        res = controller.set_overlays(zones=zones, walls=walls)
+    try:
+        with controller.job_lock:
+            if controller.state()["state"] in ACTIVE_STATES:
+                return jsonify({"ok": False, "error": "the robot is busy; edit zones while it is docked or idle"}), 409
+            res = controller.set_overlays(zones=zones, walls=walls)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"the robot did not take the change ({type(e).__name__})"}), 502
+    ok = bool(res) and all(res.values())
+    if ok:
+        # The cloud's stored map still has the old zones until the robot uploads its
+        # map again: note the floor, or it is not recognised until then.
+        try:
+            pin_active_floor(act["id"], controller.live_overlays())
+        except OSError:
+            pass
     _vec_cache.update(ts=0, data=None)
     _active_cache.update(key=None)
     invalidate_floors()
-    ok = bool(res) and all(res.values())
     return jsonify({"ok": ok, "confirmed": res,
                     **({} if ok else {"error": "the robot did not confirm the change"})}), (200 if ok else 502)
 

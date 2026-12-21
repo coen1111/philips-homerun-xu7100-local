@@ -69,6 +69,9 @@ export const gotoPoint = (x: number, y: number) => post('api/goto', { x, y });
 export const mapVector = (force = false) =>
 	fetch('api/map/vector' + (force ? '?force=1' : '')).then((r) => r.json());
 export type Floor = { id: number; name: string; time?: number };
+// a map that could only be hidden here (the cloud refused to delete it)
+export type HiddenFloor = { id: number; name: string };
+export type FloorChange = { ok: boolean; error?: string; local?: boolean; cloud_error?: string; name?: string; backup?: string; files?: number };
 
 // cleaning schedules (DP 32); days mon..sun, time HH:MM, cleaning settings as in the app
 export type Schedule = {
@@ -87,8 +90,12 @@ export const schedules = {
 	remove: (i: number) => postJson(`api/schedules/${i}/delete`, {}) as Promise<ScheduleResult>
 };
 export const floors = () =>
-	fetch('api/floors').then((r) => r.json() as Promise<{ ok: boolean; floors: Floor[]; selected: number | null; active: number | null }>);
+	fetch('api/floors').then((r) => r.json() as Promise<{ ok: boolean; floors: Floor[]; selected: number | null; active: number | null; hidden?: HiddenFloor[] }>);
 export const selectFloor = (id: number) => post('api/floors/select', { id });
+// rename or delete a map in the cloud; where the cloud refuses, `local` says it only changed here
+export const renameFloor = (id: number, name: string) => postJson('api/floors/rename', { id, name }) as Promise<FloorChange>;
+export const deleteFloor = (id: number) => postJson('api/floors/delete', { id, confirm: true }) as Promise<FloorChange>;
+export const restoreFloor = (id: number) => postJson('api/floors/restore', { id }) as Promise<FloorChange>;
 // replace the robot's zones/walls on the floor it is on (map pixel coordinates)
 export const saveOverlays = (floor: number, zones: unknown[], walls: unknown[]) =>
 	fetch('api/overlays', { method: 'POST', headers: { 'content-type': 'application/json' },
