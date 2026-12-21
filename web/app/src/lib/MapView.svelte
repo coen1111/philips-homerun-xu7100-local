@@ -315,7 +315,7 @@
 								{/if}
 
 								{#if layers.labels}
-									{#each vec.rooms.filter((r) => (r.group ?? r.id) === r.id) as room (room.id)}
+									{#each vec.rooms.filter((r: any) => (r.group ?? r.id) === r.id) as room (room.id)}
 										<g transform={`translate(${room.centroid[0]},${room.centroid[1]})`} style="pointer-events:none">
 											<text text-anchor="middle" font-size="6" font-weight="600" fill="#0b1220" stroke="#fff" stroke-width="1.6" paint-order="stroke">{room.name}</text>
 											<text y="6" text-anchor="middle" font-size="4.4" fill="#0b1220" stroke="#fff" stroke-width="1.2" paint-order="stroke">{room.area_m2} m²</text>
