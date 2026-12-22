@@ -19,7 +19,7 @@ NOTE the literal API typo: fileType value is `collect_recode` (not "record").
 `fileType=pic` lists per-cleaning history records instead.
 """
 from __future__ import annotations
-import os, json, io, time
+import os, json, io, re, time
 import requests
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -210,32 +210,205 @@ def same_overlays(stored, live):
             and (live.get("walls") is None or walls(stored) == walls(live)))
 
 
+def overlay_key(ov):
+    """A string that is equal for equal zones and walls, whatever their order
+    (None = not reported)."""
+    zones = None if ov.get("zones") is None else sorted(
+        (z["mode"], tuple(map(tuple, z["cmd"]))) for z in ov["zones"])
+    walls = None if ov.get("walls") is None else sorted(tuple(map(tuple, w["cmd"])) for w in ov["walls"])
+    return json.dumps([zones, walls])
+
+
 # ---- floors -----------------------------------------------------------------
 # Multi-floor robots keep one stored map per floor. The cloud keeps older uploads
 # of the same floor too (e.g. renamed ones), all sharing the robot's file slot in
 # `extend` (/tmp/mm_map_<slot>_1.bin) — the newest upload per slot wins.
 FLOOR_FILE = os.path.join(ROOT, "maps", "floor.json")
-_floor_cache = {"ts": 0.0, "data": None}
+_floor_cache = {"ts": 0.0, "data": None, "hidden": [], "gen": 0}
 
 
 def invalidate_floors():
-    _floor_cache.update(ts=0.0)
+    _floor_cache.update(ts=0.0, gen=_floor_cache["gen"] + 1)
 
 
 def floors(max_age=600):
-    """Cached: every map view needs this, and the Tuya IoT API quota is small."""
+    """Cached: every map view needs this, and the Tuya IoT API quota is small.
+    One entry per floor: {id, name, time, cloud_name, slot, records}. `records` are
+    all cloud records of the floor (newest first), `slot` is the file slot they
+    share; `name` is the cloud's name unless a local one replaces it
+    (floor_overrides). Hidden floors are left out (see hidden_floors)."""
+    return _floor_lists(max_age)[0]
+
+
+def hidden_floors():
+    """Floors left out of floors() by delete_floor's local fallback."""
+    return _floor_lists()[1]
+
+
+def _floor_lists(max_age=600):
+    """(shown, hidden) floors, from the cache or the cloud's list."""
     if _floor_cache["data"] is not None and time.time() - _floor_cache["ts"] < max_age:
-        return _floor_cache["data"]
+        return _floor_cache["data"], _floor_cache["hidden"]
+    import floor_overrides
+    gen = _floor_cache["gen"]
     by_slot = {}
     for m in list_maps():
-        slot = m.get("extend") or str(m["id"])
-        if slot not in by_slot or m.get("time", 0) > by_slot[slot].get("time", 0):
-            by_slot[slot] = m
-    data = sorted(({"id": m["id"], "name": m.get("file_name") or str(m["id"]),
-                    "time": m.get("time")} for m in by_slot.values()),
-                  key=lambda f: f["name"])
-    _floor_cache.update(ts=time.time(), data=data)
-    return data
+        by_slot.setdefault(m.get("extend") or str(m["id"]), []).append(m)
+    local_names, hidden = floor_overrides.names(), floor_overrides.hidden_ids()
+    shown, gone = [], []
+    for slot, recs in by_slot.items():
+        recs = sorted(recs, key=lambda r: r.get("time", 0), reverse=True)
+        local = next((local_names[r["id"]] for r in recs if r["id"] in local_names), None)
+        floor = {"id": recs[0]["id"], "name": local or recs[0].get("file_name") or str(recs[0]["id"]),
+                 "time": recs[0].get("time"), "cloud_name": recs[0].get("file_name") or "", "slot": slot,
+                 "records": [{"id": r["id"], "time": r.get("time")} for r in recs]}
+        (gone if any(r["id"] in hidden for r in recs) else shown).append(floor)
+    shown.sort(key=lambda f: f["name"])
+    gone.sort(key=lambda f: f["name"])
+    if gen == _floor_cache["gen"]:   # not when the list was invalidated while it was being read
+        _floor_cache.update(ts=time.time(), data=shown, hidden=gone)
+    return shown, gone
+
+
+FLOOR_NAME_MAX = 30
+_FLOOR_NAME = re.compile(r"[\w .,'()\-]+")
+
+
+def clean_floor_name(name):
+    """A map name the cloud and the Home Assistant select can carry; ValueError says why not."""
+    if not isinstance(name, str):
+        raise ValueError("the name must be text")
+    name = " ".join(name.split())
+    if not name or len(name) > FLOOR_NAME_MAX:
+        raise ValueError(f"a map name has 1 to {FLOOR_NAME_MAX} characters")
+    if not _FLOOR_NAME.fullmatch(name):
+        raise ValueError("use letters, digits, spaces and . , ' ( ) - in a map name")
+    return name
+
+
+def _floor_by_id(map_id, hidden=False):
+    invalidate_floors()
+    for f in (hidden_floors() if hidden else floors()):
+        if f["id"] == map_id:
+            return f
+    raise KeyError(map_id)
+
+
+def _floor_by_slot(slot):
+    """The floor of a file slot, after the cloud list changed (an id can change when a floor is renamed)."""
+    invalidate_floors()
+    return next((f for f in floors() + hidden_floors() if f["slot"] == slot), None)
+
+
+def _cloud_ok(r):
+    if not r.get("success"):
+        raise RuntimeError(f"{r.get('code')} {r.get('msg')}")
+    if r.get("result") is False:
+        raise RuntimeError("the cloud answered false")
+
+
+def rename_floor(map_id, name):
+    """Rename a map in the cloud (what the Smart Life app shows too). The change
+    is read back from the cloud's list; where the cloud refuses or does not apply
+    it, the name is kept locally instead. A name another map has is refused.
+    -> {"ok", "name", "local", "cloud_error"?}"""
+    import floor_overrides
+    name = clean_floor_name(name)
+    floor = _floor_by_id(map_id)
+    taken = {f["name"].casefold() for f in floors() + hidden_floors() if f["slot"] != floor["slot"]}
+    if name.casefold() in taken:
+        raise ValueError("another map already has that name")
+    c, did = _cloud()
+    try:
+        _cloud_ok(c.request("POST", f"/v1.0/users/sweepers/file/{did}/file-name",
+                            {"id": floor["id"], "fileName": name}))
+        now = _floor_by_slot(floor["slot"])
+        if not now or now["cloud_name"] != name:
+            raise RuntimeError("the cloud still lists the old name")
+        for rec in floor["records"] + now["records"]:
+            floor_overrides.clear_name(rec["id"])
+        invalidate_floors()
+        return {"ok": True, "name": name, "local": False}
+    except Exception as e:
+        cloud_error = str(e)
+    floor_overrides.set_name(floor["id"], name)
+    invalidate_floors()
+    return {"ok": True, "name": name, "local": True, "cloud_error": cloud_error}
+
+
+def backup_floor(floor):
+    """Save the map files of every record of a floor under maps/deleted/ before the
+    cloud copies go. Raises, without the pre-signed link in the message, when a file
+    that exists in the cloud cannot be saved in full: nothing is deleted then.
+    A record the cloud holds no file for has nothing to lose. -> (folder, files saved)"""
+    c, did = _cloud()
+    folder = os.path.join(ROOT, "maps", "deleted", f"{int(time.time())}_{floor['id']}")
+    os.makedirs(folder, exist_ok=True)
+    saved = 0
+    for rec in floor["records"]:
+        r = c.get(f"/v1.0/users/sweepers/file/{did}/download?id={rec['id']}")
+        if not r.get("success"):
+            raise RuntimeError(f"backup failed: record {rec['id']}: {r.get('code')} {r.get('msg')}")
+        for key in ("app_map", "robot_map"):
+            url = (r.get("result") or {}).get(key)
+            if not url:
+                continue
+            try:
+                resp = requests.get(url, timeout=30)   # pre-signed, no auth
+                resp.raise_for_status()
+                blob = resp.content
+            except requests.RequestException as e:
+                raise RuntimeError(f"backup failed: record {rec['id']} {key} could not be downloaded "
+                                   f"({type(e).__name__})") from None
+            if not blob:
+                raise RuntimeError(f"backup failed: record {rec['id']} {key} came back empty")
+            with open(os.path.join(folder, f"{rec['id']}_{rec['time']}_{key}.bin"), "wb") as f:
+                f.write(blob)
+            saved += 1
+    with open(os.path.join(folder, "floor.json"), "w") as f:
+        json.dump({**{k: floor[k] for k in ("id", "name", "cloud_name", "time", "records")}, "files": saved}, f)
+    return folder, saved
+
+
+def delete_floor(map_id, guard=None):
+    """Delete a floor's map records in the cloud, after saving a backup. `guard` is
+    a context manager entered just before the cloud call and held through it (the
+    server uses it to keep the robot from starting a job in between); what it raises
+    aborts the delete. The cloud list is read again to confirm; where the cloud
+    refuses or still lists the map, the floor is hidden locally instead. The robot
+    keeps its own copy of the map: it can come back in the cloud list after the
+    robot's next upload. -> {"ok", "local", "backup", "files", "cloud_error"?}"""
+    import contextlib
+    import floor_overrides
+    floor = _floor_by_id(map_id)
+    ids = [r["id"] for r in floor["records"]]
+    folder, files = backup_floor(floor)
+    backup = os.path.relpath(folder, ROOT)
+    c, did = _cloud()
+    with guard or contextlib.nullcontext():
+        try:
+            _cloud_ok(c.request("DELETE", f"/v1.0/users/sweepers/file/{did}/clean-history",
+                                {"fileIds": ",".join(str(i) for i in ids)}))
+            invalidate_floors()
+            left = {r["id"] for f in floors() + hidden_floors() for r in f["records"]}
+            if left & set(ids):
+                raise RuntimeError("the cloud still lists the map")
+            floor_overrides.forget(ids)
+            return {"ok": True, "local": False, "backup": backup, "files": files}
+        except Exception as e:
+            cloud_error = str(e)
+    floor_overrides.hide(floor["id"])
+    invalidate_floors()
+    return {"ok": True, "local": True, "backup": backup, "files": files, "cloud_error": cloud_error}
+
+
+def restore_floor(map_id):
+    """Show a floor that delete_floor only hid locally."""
+    import floor_overrides
+    floor = _floor_by_id(map_id, hidden=True)
+    for r in floor["records"]:
+        floor_overrides.unhide(r["id"])
+    invalidate_floors()
 
 
 def selected_floor():
@@ -285,12 +458,50 @@ def floor_map_bytes(floor):
         return None
 
 
+PIN_FILE = os.path.join(ROOT, "maps", "active_pin.json")
+EMPTY_PIN_S = 1800   # a note made while no zone or wall was left says little about the floor: short-lived
+
+
+def pin_active_floor(floor_id, overlays):
+    """Remember that the robot, with these zones and walls, is on this floor.
+
+    After an edit the robot reports zones that no stored map has yet: the cloud
+    keeps the old ones until the robot uploads its map again, usually after its
+    next run. Without this note the floor could not be recognised until then and
+    editing would stop right after a save."""
+    os.makedirs(os.path.dirname(PIN_FILE), exist_ok=True)
+    tmp = PIN_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"floor": floor_id, "key": overlay_key(overlays), "ts": time.time()}, f)
+    os.replace(tmp, PIN_FILE)
+
+
+def _pinned_floor(live):
+    """The floor of pin_active_floor, while the robot still reports what it had
+    then (and, when that was nothing, only for a while)."""
+    try:
+        with open(PIN_FILE) as f:
+            pin = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(pin, dict) or pin.get("key") != overlay_key(live):
+        return None
+    if not (live.get("zones") or live.get("walls")) and time.time() - pin.get("ts", 0) > EMPTY_PIN_S:
+        return None
+    return next((f for f in floors() if f["id"] == pin.get("floor")), None)
+
+
 def active_floor(live):
-    """The floor whose stored zones and walls match what the robot reports live
-    (frames.overlays() of DP 15), or None when there is no unambiguous match."""
+    """The floor the robot is on: the one it was last edited on while the robot
+    still reports what it had then (the cloud's stored map lags behind an edit);
+    else the floor whose stored zones and walls match what the robot reports live
+    (frames.overlays() of DP 15); else None (no unambiguous match)."""
     import frames
     if not live or (live.get("zones") is None and live.get("walls") is None):
         return None
+    pinned = _pinned_floor(live)
+    if pinned:
+        return pinned
     hits = []
     for fl in floors():
         b = floor_map_bytes(fl)

@@ -66,6 +66,13 @@ class BaseBackend:
         self._raw = {}
         self._last_update = 0.0
         self.connected = False
+        # Why the robot is not answering (see link_problem): what the last poll got
+        # back, and what the last look around the network found. Plain sentences, never
+        # keys or payloads: they are shown in the UI and may be copied into a bug report.
+        self._down_since = None
+        self._link_error = None
+        self._link_scan = None
+        self._link_scan_at = None
         # last zones / walls the robot reported on DP 15 (frames.overlays shape)
         self._overlays = {"zones": None, "walls": None, "ts": 0.0}
         self._raw_b64 = None    # True when the robot reports raw DPs as base64
@@ -188,7 +195,19 @@ class BaseBackend:
             "fault": self._get(raw, "fault"),
             "raw": raw,
             "last_update": self._last_update,
+            "link_error": None if self.connected else self._link_error,
+            "link_scan": None if self.connected else self._link_scan,
+            "link_scan_at": None if self.connected else self._link_scan_at,
+            "offline_since": None if self.connected else self._down_since,
+            "robot_address": (getattr(self, "cfg", None) or {}).get("ip"),
         }
+
+    def link_problem(self):
+        """None while the robot is connected, else one sentence on why it is not."""
+        if self.connected:
+            return None
+        err = self._link_error
+        return "the robot is not connected" + (f" ({err})" if err else "")
 
     # Consumable life counters: value = minutes remaining. The full life comes
     # from the model's DP spec ("max"); these defaults are the XU7100's.
@@ -643,6 +662,24 @@ class TuyaBackend(BaseBackend):
         except Exception:
             pass
 
+    @staticmethod
+    def _why(answer):
+        """What a failed status() or a dead socket means, as one short sentence.
+        Only tinytuya's own message and code, or the exception's kind and text:
+        nothing that carries a key."""
+        if isinstance(answer, BaseException):
+            return f"{type(answer).__name__}: {str(answer)[:100]}"
+        if isinstance(answer, dict):
+            msg, code = answer.get("Error"), answer.get("Err")
+            if msg or code:
+                text = str(msg or "error")[:100]
+                if str(code) == "914":
+                    text = "the robot refused the local key or protocol version: " + text
+                return f"{text} (Tuya {code})" if code else text
+            if isinstance(answer.get("dps"), dict):
+                return "answered, but with no data points"
+        return "no answer"
+
     def _recover(self):
         """Called on every poll without an answer: reconnect, then rediscover."""
         now = time.time()
@@ -696,14 +733,15 @@ class TuyaBackend(BaseBackend):
             hosts = [h for h in ex.map(port_open, net.hosts()) if h]
         mine = float(self.cfg.get("version", 3.5))
         versions = [mine] + [v for v in (3.5, 3.4, 3.3) if v != mine]
+        answers = {}   # host -> the distinct reasons it gave, over the protocol versions tried
         for host in sorted(hosts, key=lambda h: h != old):
             for v in versions:
                 d = self._tt.Device(self.cfg["device_id"], host, self.cfg["local_key"], version=v)
                 d.set_socketTimeout(4)
                 try:
                     r = d.status()
-                except Exception:
-                    r = None
+                except Exception as e:
+                    r = e
                 finally:
                     try:
                         d.close()
@@ -714,8 +752,13 @@ class TuyaBackend(BaseBackend):
                         print(f"[controller] robot found at {host} (Tuya {v}), it was at {old}: "
                               "give it a fixed address in the router and the app options", flush=True)
                     return host, v
-        print(f"[controller] robot not found on {net} (Tuya port open on: "
-              f"{', '.join(hosts) or 'none'})", flush=True)
+                why = self._why(r)
+                if why not in answers.setdefault(host, []):
+                    answers[host].append(why)
+        found = "; ".join(f"{h}: {' / '.join(w)}" for h, w in answers.items())
+        note = f"searched {net}; Tuya port open on {found or 'no device'}; none answered as this robot"
+        self._link_scan, self._link_scan_at = note, time.time()
+        print(f"[controller] robot not found: {note}", flush=True)
         return None
 
     def refresh(self):
@@ -724,10 +767,12 @@ class TuyaBackend(BaseBackend):
         # one message per poll falls further and further behind: the app showed
         # "charging, 73%" while the robot was at 83% and off the dock. Drain
         # everything queued after the query and apply it in arrival order.
+        why = None
         try:
             msgs = [self.dev.status()]
         except Exception as e:   # a dead socket must still count as no answer
             msgs = [{"Error": str(e)}]
+            why = self._why(e)
         self.dev.set_socketTimeout(0.4)
         try:
             for _ in range(100):
@@ -752,10 +797,12 @@ class TuyaBackend(BaseBackend):
             with self._lock:
                 self._last_update = time.time()
                 self.connected = True
+                self._link_error = self._link_scan = self._link_scan_at = None
             self._down_since = None
         else:
             if isinstance(msgs[0], dict) and msgs[0].get("Error"):
                 self.connected = False
+            self._link_error = why or self._why(msgs[0] if msgs else None)
             self._recover()
         return self.raw()
 

@@ -11,6 +11,8 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			// SvelteKit 3 no longer provides $lib by itself; 15 Svelte files import from it.
+			alias: { $lib: 'src/lib' },
 			adapter: adapter({
 				pages: '../dist',
 				assets: '../dist',

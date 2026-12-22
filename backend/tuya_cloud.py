@@ -89,6 +89,29 @@ class TuyaCloud:
                          headers=self._headers("GET", cpath), timeout=timeout)
         return r.json()
 
+    def request(self, method, path, params=None, timeout=20):
+        """Signed POST/DELETE whose parameters all travel in the query string (the
+        sweeper file calls: rename a map, delete map files).
+
+        The query is built here and sent as is, with every value percent-encoded
+        (%20, not +). Tuya's own SDKs sign the plain values; when the cloud answers
+        1004 (sign invalid) and a value needed encoding, the call is repeated once
+        signed over the encoded query, the way it went out."""
+        from urllib.parse import quote
+        params = {k: str(v) for k, v in (params or {}).items()}
+        encoded = {k: quote(v, safe="") for k, v in params.items()}
+        query = "&".join(f"{k}={encoded[k]}" for k in sorted(params))
+        url = self.endpoint + path + ("?" + query if query else "")
+
+        def send(signed_values):
+            spath = path + ("?" + "&".join(f"{k}={signed_values[k]}" for k in sorted(params)) if params else "")
+            return requests.request(method, url, headers=self._headers(method, spath), timeout=timeout).json()
+
+        data = send(params)
+        if data.get("code") == 1004 and encoded != params:
+            data = send(encoded)
+        return data
+
     # ---- high level -------------------------------------------------------
     def ping(self):
         """Validate creds + region. Returns the access token on success."""
