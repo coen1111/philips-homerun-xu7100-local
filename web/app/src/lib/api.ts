@@ -11,6 +11,14 @@ export type RobotState = {
 	fault: unknown;
 	raw: Record<string, unknown>;
 	last_update: number;
+	/** Why the robot isn't answering, while it is offline (a sentence, never a key). */
+	link_error?: string | null;
+	/** What the last look around the network found, and when (epoch seconds). */
+	link_scan?: string | null;
+	link_scan_at?: number | null;
+	/** Epoch seconds of the first poll without an answer. */
+	offline_since?: number | null;
+	robot_address?: string | null;
 };
 
 export type MapMeta = {

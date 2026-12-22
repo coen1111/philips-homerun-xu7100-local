@@ -12,6 +12,7 @@
 	import { Button } from '$lib/components/ui/button';
 	import Segment from '$lib/components/Segment.svelte';
 	import MapView from '$lib/MapView.svelte';
+	import LinkNotice from '$lib/LinkNotice.svelte';
 	import RobotAvatar from '$lib/RobotAvatar.svelte';
 	import VoiceStudio from '$lib/VoiceStudio.svelte';
 	import CareTab from '$lib/panels/CareTab.svelte';
@@ -266,6 +267,8 @@
 			{/if}
 		</div>
 	</header>
+
+	<LinkNotice {s} />
 
 	<!-- tabs -->
 	<div class="mt-6 flex justify-center">

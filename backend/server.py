@@ -572,6 +572,15 @@ def _idle_robot():
     return guard()
 
 
+def _offline_reply(consequence):
+    """A 503 for a change that needs the robot, while the robot is not connected;
+    None while it is. The reason is what the controller last saw (no keys in it)."""
+    problem = controller.link_problem()
+    if problem is None:
+        return None
+    return jsonify({"ok": False, "error": f"{problem}, so {consequence}"}), 503
+
+
 @app.post("/api/floors/rename")
 def api_floors_rename():
     """Rename a map: body {"id": record id, "name": "..."}. Done in the Tuya cloud (the Smart
@@ -595,7 +604,8 @@ def api_floors_delete():
     """Delete a map: body {"id": record id, "confirm": true}. Its files are saved under
     maps/deleted/ first. Deleted in the Tuya cloud; when the cloud refuses, the map is
     only hidden in this app ("local": true). Refused for the map the robot is on, when
-    the app cannot tell which map that is, for the last map, and while a job runs."""
+    the app cannot tell which map that is (also while the robot is not connected: 503),
+    for the last map, and while a job runs."""
     b = _json_object()
     if b.get("confirm") is not True:
         return jsonify({"ok": False, "error": "confirm the delete"}), 400
@@ -607,6 +617,9 @@ def api_floors_delete():
             return jsonify({"ok": False, "error": "unknown map"}), 404
         if len(fl) < 2:
             return jsonify({"ok": False, "error": "this is the only map"}), 409
+        offline = _offline_reply("the app can't tell which map it is on and nothing was deleted")
+        if offline:
+            return offline
         # not from the caches: this is about to be irreversible
         act = _fresh_active_floor()
         if act is None:
@@ -720,9 +733,12 @@ def api_overlays_set():
     Pixel coordinates of that floor's map; a zone has 3 to 12 corners. Refused while a
     job runs or when the robot is on another floor (it only accepts zones for the map
     it has loaded): the robot is asked for its zones first, so a floor that was only
-    cached cannot be written to."""
+    cached cannot be written to. 503 while the robot is not connected."""
     b = _json_object()
     from stored_map import floors, floor_map_bytes, parse_header, invalidate_floors, pin_active_floor
+    offline = _offline_reply("the zones and walls can't be saved")
+    if offline:
+        return offline
     act = _fresh_active_floor()
     if not act or act["id"] != b.get("floor"):
         return jsonify({"ok": False, "error": "the robot is not on this floor; edit the floor it is on"}), 409
