@@ -3,8 +3,8 @@
 	import { toast } from 'svelte-sonner';
 	import {
 		api, diagnostics, startMapping, drive, toggle, setVolume,
-		mapVector, floors as getFloors, selectFloor, renameFloor, deleteFloor, restoreFloor, useFloor, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
-		type RobotState, type MapMeta, type Diagnostics, type Floor, type HiddenFloor, type FloorChange
+		mapVector, floors as getFloors, selectFloor, renameFloor, deleteFloor, restoreFloor, oldMaps, oldZones, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
+		type RobotState, type MapMeta, type Diagnostics, type Floor, type HiddenFloor, type FloorChange, type OldCopy
 	} from '$lib/api';
 	import { area, dur } from '$lib/format';
 	import { materialize, rise } from '$lib/transitions';
@@ -77,14 +77,17 @@
 		if (!r.ok) toast.error(r.error ?? 'Not restored'); else toast('Map shown again');
 		await loadFloors();
 	}
-	async function doUseFloor(id: number) {
-		const r = await useFloor(id).catch(() => ({ ok: false, error: 'backend unreachable', zones: undefined }));
-		if (!r.ok) toast.error(`The app could not put the map on the robot: ${r.error ?? 'unknown error'}`, { duration: 12000 });
-		else if (r.zones === 'missing') toast.warning('The robot loaded the map, but did not confirm its no-go zones and walls. Check them on the map and save them again.', { duration: 12000 });
-		else toast.success('The robot loaded the map, with its no-go zones and walls');
-		await loadFloors();
-		await reloadVector(true);
-		return !!r.ok;
+	// zones of an old map on the floor that is shown: null (after saying why) when they can't be had
+	async function doOldMaps(floor: number) {
+		const r = await oldMaps(floor).catch(() => ({ ok: false, error: 'backend unreachable', maps: undefined, unreadable: 0 }));
+		if (!r.ok || !r.maps) { toast.error(r.error ?? 'No list of old maps'); return null; }
+		if (r.unreadable) toast.warning(`${r.unreadable} old ${r.unreadable === 1 ? 'map' : 'maps'} could not be read`);
+		return r.maps;
+	}
+	async function doOldZones(floor: number, key: string) {
+		const r = await oldZones(floor, key).catch(() => ({ ok: false, error: 'backend unreachable' }));
+		if (!r.ok) { toast.error(r.error ?? 'The old zones could not be read'); return null; }
+		return r as OldCopy;
 	}
 	async function doSaveOverlays(zones: any[], walls: any[], floor: number | null) {
 		if (floor == null) return false;
@@ -337,7 +340,7 @@
 					</div>
 					<MapView {vec} bind:selected floors={floorList} {floorId} onfloor={switchFloor}
 						{hiddenFloors} onrenamefloor={doRenameFloor} ondeletefloor={doDeleteFloor} onrestorefloor={doRestoreFloor}
-						onusefloor={doUseFloor} connected={!!s?.connected}
+						onoldmaps={doOldMaps} onoldzones={doOldZones} connected={!!s?.connected} zoneShapes={diag?.capabilities?.zone_shapes ?? ['rect']}
 						{activeFloorName} onsaveoverlays={doSaveOverlays} onsuggestion={doSuggestion}
 						onrename={ctxRename} onmerge={ctxMerge} onunmerge={doUnmerge}
 						onsplit={ctxSplit} onunsplit={ctxUnsplit} oncleanroom={ctxCleanRoom} />

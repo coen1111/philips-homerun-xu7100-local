@@ -1,10 +1,12 @@
 // Geometry for drawing the robot's no-go zones and virtual walls (map pixels).
 //
-// The robot takes a zone as a polygon of 3 to 12 corners and a wall as two points. The same limits
-// are enforced by the backend (server.py, _parse_overlays), which is the one that decides.
+// The robot takes a zone as a polygon of 3 to 12 corners and a wall as two points; some models only
+// take upright rectangles (capabilities.zone_shapes). The same limits are enforced by the backend (server.py, _parse_overlays), which is the one that decides.
 
 export type Pt = [number, number];
 export type Zone = { mode: number; px: Pt[] };
+/** How a zone can be drawn: a rectangle, a round shape, or corner by corner. */
+export type ZoneShape = 'rect' | 'oval' | 'poly';
 export type Wall = { px: [number, number, number, number] };
 
 /** Corners of a round shape: every 30 degrees. */
@@ -27,6 +29,12 @@ export function rectangle(a: Pt, b: Pt): Pt[] {
 		[r, d],
 		[l, d]
 	];
+}
+
+/** The smallest upright rectangle around some points. */
+export function boxAround(px: Pt[]): Pt[] {
+	const [xs, ys] = [px.map((p) => p[0]), px.map((p) => p[1])];
+	return rectangle([Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]);
 }
 
 /** An oval inside the box a-b, as a polygon. */
@@ -106,3 +114,59 @@ export function budgetProblem(zones: Zone[], walls: Wall[]): string | null {
 export const distance = (a: Pt, b: Pt) => Math.hypot(b[0] - a[0], b[1] - a[1]);
 
 export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/** How an old map lies on a new one: turned clockwise by `angle` degrees around its pivot, then shifted. */
+export type Fit = { angle: number; dx: number; dy: number; match: number };
+
+/** Points of the old map, on the new one. */
+export function place(px: Pt[], pivot: Pt, fit: Fit): Pt[] {
+	const t = (fit.angle * Math.PI) / 180;
+	const [c, s] = [Math.cos(t), Math.sin(t)];
+	return px.map(([x, y]): Pt => {
+		const [u, v] = [x - pivot[0], y - pivot[1]];
+		return [round1(u * c - v * s + pivot[0] + fit.dx), round1(u * s + v * c + pivot[1] + fit.dy)];
+	});
+}
+
+/** The part of a zone that lies on the map; null when nothing worth a zone is left. */
+export function clipZone(px: Pt[], width: number, height: number): Pt[] | null {
+	// cut along one side of the map at a time (Sutherland-Hodgman)
+	const sides: [0 | 1, number, number][] = [[0, 0, 1], [0, width, -1], [1, 0, 1], [1, height, -1]];
+	let out = px;
+	for (const [axis, edge, sign] of sides) {
+		const inside = (p: Pt) => (p[axis] - edge) * sign >= 0;
+		const next: Pt[] = [];
+		out.forEach((p, i) => {
+			const prev = out[(i + out.length - 1) % out.length];
+			if (inside(p) !== inside(prev)) {
+				const f = (edge - prev[axis]) / (p[axis] - prev[axis]);
+				next.push([round1(prev[0] + (p[0] - prev[0]) * f), round1(prev[1] + (p[1] - prev[1]) * f)]);
+			}
+			if (inside(p)) next.push(p);
+		});
+		out = next;
+	}
+	out = out.filter((p, i) => distance(p, out[(i + 1) % out.length]) > 0);
+	// too many corners for the robot: pull the corners that lie outside onto the edge instead
+	if (out.length > MAX_CORNERS) out = px.map((p): Pt => [clamp(p[0], 0, width), clamp(p[1], 0, height)]);
+	return polygonProblem(out) ? null : out;
+}
+
+/** The part of a wall that lies on the map; null when nothing worth a wall is left. */
+export function clipWall(px: Wall['px'], width: number, height: number): Wall['px'] | null {
+	const [x1, y1, x2, y2] = px;
+	let [from, to] = [0, 1];
+	for (const [start, delta, max] of [[x1, x2 - x1, width], [y1, y2 - y1, height]]) {
+		if (delta === 0) {
+			if (start < 0 || start > max) return null;
+			continue;
+		}
+		const [a, b] = [-start / delta, (max - start) / delta];
+		from = Math.max(from, Math.min(a, b));
+		to = Math.min(to, Math.max(a, b));
+	}
+	if (from >= to) return null;
+	const at = (f: number): Pt => [round1(x1 + (x2 - x1) * f), round1(y1 + (y2 - y1) * f)];
+	const [a, b] = [at(from), at(to)];
+	return distance(a, b) < MIN_SIDE ? null : [a[0], a[1], b[0], b[1]];
+}

@@ -75,8 +75,6 @@ class BaseBackend:
         self._link_scan_at = None
         # last zones / walls the robot reported on DP 15 (frames.overlays shape)
         self._overlays = {"zones": None, "walls": None, "ts": 0.0}
-        # the robot's last answer to "use this stored map" (use_map)
-        self._map_answer = {"ok": None, "raw": "", "ts": 0.0}
         self._raw_b64 = None    # True when the robot reports raw DPs as base64
         # cleaning schedules from DP 32 (schedule.decode shape)
         self._schedules = {"max": 8, "schedules": None, "ts": 0.0}
@@ -96,20 +94,12 @@ class BaseBackend:
             return
         # answer in the encoding the robot reports in (the XU7100 uses hex)
         self._raw_b64 = kind == "b64"
-        self._note_map_answer(buf)
         ov = frames.overlays(buf)
         with self._lock:
             for k in ("zones", "walls"):
                 if ov[k] is not None:
                     self._overlays[k] = ov[k]
                     self._overlays["ts"] = time.time()
-
-    def _note_map_answer(self, buf):
-        import frames
-        ok = frames.use_map_result(buf)
-        if ok is not None:
-            with self._lock:
-                self._map_answer = {"ok": ok, "raw": buf.hex(), "ts": time.time()}
 
     def _note_schedules(self, val, ts=None):
         import base64
@@ -259,6 +249,14 @@ class BaseBackend:
         "escape": "trapped, could not escape",
     }
 
+    # Robots that only take upright rectangles as no-go and no-mop zones. An XU2000 didn't take
+    # round zones (12 corners) or zones with free corners: it kept the zones it had (2026-12-28).
+    RECTANGLES_ONLY = ("XU2000",)
+
+    def zone_shapes(self) -> list[str]:
+        """The shapes of a zone this model takes: "rect", and maybe "oval" and "poly" (free corners)."""
+        return ["rect"] if any(m in MODEL for m in self.RECTANGLES_ONLY) else ["rect", "oval", "poly"]
+
     def capabilities(self) -> dict:
         """What this model supports, so the UI and HA only offer real controls."""
         return {
@@ -269,6 +267,7 @@ class BaseBackend:
             "fan_levels": _schema_values("fan"),
             "water_levels": _schema_values("water"),
             "modes": _schema_values("mode"),
+            "zone_shapes": self.zone_shapes(),
             "features": sorted(n for n, e in SCHEMA.items()
                                if isinstance(e, dict) and e.get("dp")),
         }
@@ -531,121 +530,10 @@ class BaseBackend:
                     self._overlays["ts"] = time.time()
         return ok
 
-    USE_MAP_WAIT = 15.0    # seconds for the robot to answer a use-map command, per try
-    USE_MAP_PROOF = 12.0   # and then to report the map it loaded
-    USE_MAP_PAUSE = 2.5    # between two tries, so a late answer to one isn't taken for the next one's
-
-    def map_report(self) -> dict:
-        """{"maps": how many maps the robot says it stores, "id": the id it reports}, None
-        for what this model or robot doesn't report."""
-        raw = self.raw()
-        maps, mid = self._get(raw, "map_num"), self._get(raw, "map_id")
-        return {"maps": maps if type(maps) is int else None, "id": str(mid) if mid not in (None, "") else None}
-
     def has_no_map(self) -> bool:
         """The robot says it stores no maps, and it reports no zones or walls either."""
-        live = self.live_overlays()
-        return self.map_report()["maps"] == 0 and not live.get("zones") and not live.get("walls")
-
-    def use_map(self, tries, wanted, timeout=None, settle=None) -> dict:
-        """Make the robot load a stored map: send the `tries` (stored_map.use_map_tries) one
-        by one until the robot shows that it loaded one. `wanted` are the zones and walls
-        stored with that map. Call it with job_lock held, on an idle robot.
-
-        The robot's answer is not enough: an XU2000 without maps answered "done" and still
-        had none. What counts is what it reports afterwards: another number of maps, another
-        map id, or the map's own zones and walls when it reported something else before.
-        -> {"ok": True when that proof came, "answer": True | False | None (none came), "proof"}"""
-        import frames
-        from stored_map import same_overlays
-        dp = _schema_dp("command_trans")
-        if not dp:
-            return {"ok": False, "answer": None, "proof": None}
-        timeout = self.USE_MAP_WAIT if timeout is None else timeout
-        settle = self.USE_MAP_PROOF if settle is None else settle
-        before = self.map_report()
-
-        def on_wanted():
-            live = self.live_overlays()
-            return (live.get("zones") is not None and live.get("walls") is not None
-                    and same_overlays(wanted, live))
-
-        tell_tale = bool(wanted.get("zones") or wanted.get("walls")) and not on_wanted()
-
-        def proof():
-            now = self.map_report()
-            if now["maps"] and now["maps"] != before["maps"]:
-                return "maps"
-            if now["id"] and now["id"] != before["id"]:
-                return "id"
-            return "zones" if tell_tale and on_wanted() else None
-
-        answers = []
-        for n, t in enumerate(tries, 1):
-            if n > 1:
-                time.sleep(self.USE_MAP_PAUSE)
-            sent = time.time()
-            self._write(dp, self._raw_value(frames.encode_use_map(t["id"], t["url"], flag=t["flag"])))
-            answer, raw = self._wait_map_answer(sent, timeout)
-            answers.append(answer)
-            # a robot that stayed silent had its time already: one short look is enough
-            found = None if answer is False else self._wait_map_proof(
-                proof, sent, settle if answer else settle / 3, ask=tell_tale)
-            now = self.map_report()
-            print(f"[maps] try {n}/{len(tries)} ({t['what']}): answer {raw or 'none'}, robot has "
-                  f"{now['maps']} maps, map id {now['id']}, proof {found}", flush=True)
-            if found:
-                return {"ok": True, "answer": answer, "proof": found}
-        return {"ok": False, "answer": True if True in answers else False if False in answers else None,
-                "proof": None}
-
-    def _wait_map_answer(self, sent, timeout):
-        """(True/False, the frame as hex) from the robot's answer after `sent`, (None, "") when
-        none came. The LAN poll doesn't always pass a DP 15 report on; the cloud has it
-        moments later."""
-        import frames
-        end, next_cloud = sent + timeout, sent + 3
-        while time.time() < end:
-            with self._lock:
-                got = dict(self._map_answer)
-            if got["ts"] >= sent:
-                return got["ok"], got["raw"]
-            if time.time() >= next_cloud:
-                p = self._cloud_dp("command_trans", sent, timeout=max(1.0, end - time.time()))
-                buf = frames.decode_raw(p["value"]) if p else None
-                ok = frames.use_map_result(buf) if buf else None
-                if ok is not None:
-                    return ok, buf.hex()
-                next_cloud = time.time() + 3
-            time.sleep(min(0.5, timeout / 10))
-        return None, ""
-
-    def _wait_map_proof(self, proof, sent, settle, ask):
-        """What proof() gives within `settle` seconds; `ask` for the robot's zones meanwhile."""
-        end, next_ask = time.time() + settle, 0.0
-        while True:
-            found = proof()
-            if found:
-                return found
-            if time.time() >= end:
-                if ask:   # the LAN poll doesn't always pass a DP 15 report on
-                    self._take_cloud_overlays(sent)
-                return proof()
-            if ask and time.time() >= next_ask:
-                self.query_overlays()
-                next_ask = time.time() + 4
-            time.sleep(min(0.5, settle / 10))
-
-    def _take_cloud_overlays(self, since):
-        """Take over the zones/walls of the robot's last cloud report, if newer than `since`."""
-        ov = self._cloud_overlays(since, timeout=8)
-        if not ov:
-            return
-        with self._lock:
-            for k in ("zones", "walls"):
-                if ov[k] is not None:
-                    self._overlays[k] = ov[k]
-                    self._overlays["ts"] = max(self._overlays["ts"], ov["ts"])
+        live, maps = self.live_overlays(), self._get(self.raw(), "map_num")
+        return type(maps) is int and maps == 0 and not live.get("zones") and not live.get("walls")
 
     def refresh_overlays(self, max_age=600):
         """Take the robot's zones/walls from its last cloud report when ours are

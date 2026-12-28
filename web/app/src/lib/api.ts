@@ -1,3 +1,5 @@
+import type { Fit, Wall, Zone, ZoneShape } from './shapes';
+
 export type RobotState = {
 	source: 'robot' | 'sim';
 	connected: boolean;
@@ -58,7 +60,7 @@ export type Diagnostics = {
 	components: Record<string, string>;
 	toggles?: Record<string, { label: string; on: boolean }>;
 	settings?: Record<string, number>;
-	capabilities?: { model?: string; name?: string; fan_levels?: string[]; water_levels?: string[]; features?: string[] };
+	capabilities?: { model?: string; name?: string; fan_levels?: string[]; water_levels?: string[]; features?: string[]; zone_shapes?: ZoneShape[] };
 };
 
 export const diagnostics = () => fetch('api/diagnostics').then((r) => r.json() as Promise<Diagnostics>);
@@ -104,13 +106,20 @@ export const selectFloor = (id: number) => post('api/floors/select', { id });
 export const renameFloor = (id: number, name: string) => postJson('api/floors/rename', { id, name }) as Promise<FloorChange>;
 export const deleteFloor = (id: number) => postJson('api/floors/delete', { id, confirm: true }) as Promise<FloorChange>;
 export const restoreFloor = (id: number) => postJson('api/floors/restore', { id }) as Promise<FloorChange>;
-// make the robot load a stored map (it replaces the one it has); takes up to a minute
-export const useFloor = (id: number) =>
-	postJson('api/floors/use', { id, confirm: true }) as Promise<{ ok: boolean; error?: string; zones?: 'loaded' | 'sent' | 'missing' }>;
 // replace the robot's zones/walls on the floor it is on (map pixel coordinates)
 export const saveOverlays = (floor: number, zones: unknown[], walls: unknown[]) =>
 	fetch('api/overlays', { method: 'POST', headers: { 'content-type': 'application/json' },
 		body: JSON.stringify({ floor, zones, walls }) }).then((r) => r.json() as Promise<{ ok: boolean; error?: string }>);
+// old maps whose zones and walls can be copied onto a floor, and how one of them lies on it
+export type OldMap = { key: string; name: string | null; time: number; zones: number; walls: number };
+export type OldCopy = {
+	key: string; name: string | null; time: number; pivot: [number, number]; outline: [number, number][];
+	zones: Zone[]; walls: Wall[]; fits: Fit[];
+};
+export const oldMaps = (floor: number) =>
+	fetch(`api/zones/old?floor=${floor}`).then((r) => r.json() as Promise<{ ok: boolean; error?: string; maps?: OldMap[]; unreadable?: number }>);
+export const oldZones = (floor: number, key: string) =>
+	fetch(`api/zones/old/${encodeURIComponent(key)}?floor=${floor}`).then((r) => r.json() as Promise<{ ok: boolean; error?: string } & Partial<OldCopy>>);
 export const decideSuggestion = (id: string, action: 'apply' | 'dismiss') =>
 	fetch('api/watchdog/suggestion', { method: 'POST', headers: { 'content-type': 'application/json' },
 		body: JSON.stringify({ id, action }) }).then((r) => r.json() as Promise<{ ok: boolean; error?: string }>);
