@@ -492,7 +492,7 @@
 							{:else}
 								<span>Is the robot on “{shownFloor.name}” now? This replaces the map it has loaded.</span>
 								<button class="rounded-full bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50" disabled={busyFloor} onclick={putOnRobot}>
-									{sendingMap ? 'Sending… (up to a minute)' : 'Yes, put it on the robot'}</button>
+									{sendingMap ? 'Sending… (up to two minutes)' : 'Yes, put it on the robot'}</button>
 								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" disabled={busyFloor}
 									onclick={() => (confirmUse = false)}>Cancel</button>
 							{/if}

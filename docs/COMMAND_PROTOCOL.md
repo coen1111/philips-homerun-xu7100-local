@@ -193,14 +193,24 @@ See backend/frames.py. The XU2000 only acts on base64 values; hex is ignored.
 ```
 ab 00 | len(body):4BE | body | chk      chk = sum(body) & 0xFF
 body  = 0x2E + mapId(4BE) + urlLen(4BE) + url(ascii)
-answer: 0x2F + ret    ret 1 = done
+answer: 0x2F + ret    ret 1 = the robot took the command, NOT that it has the map
 ```
 
 Layout from Tuya's published encoder (npm `@ray-js/robot-protocol`, `encodeUseMap0x2e`);
-`frames.encode_use_map` gives the same bytes. `mapId` is the id of the map's cloud record (4
-bytes, not the slot in the map header): Tuya's `useHistoryMap` hook passes one and the same id to
-the cloud's file delete and to the robot. `url` is the pre-signed link of the record's `robot_map`.
+`frames.encode_use_map` gives the same bytes.
+
+Tried on an XU2000 without any map (2026-12-28, after a factory reset): `mapId` = the id of the
+cloud record, `url` = the record's `robot_map`. The robot answered ret 1 within seconds, twice,
+but kept reporting 0 maps (DP 108), map id "10000" (DP 110) and no zones. So the answer proves
+nothing: `controller.use_map` waits until DP 108, DP 110 or the zones change.
+
+What Tuya's own panel sends (its robot vacuum codelab, "Use Map"): a `mapId` that is another
+field than the `id` it deletes a map with, and a link to `robotUseFile`, another file than the
+one it draws. The likely `mapId` is the robot's own number: it is in the slot name in the cloud
+list (`extend`: `/tmp/mm_map_<number>_1.bin`) and in bytes 1-2 of the map file's header.
+Which of the cloud API's two files is `robotUseFile` is not known: `robot_map` by its name, but
+that is also the one that can be drawn (layout and zones).
 
 This robot's voice command (0x34) needs a leading flag byte that Tuya's encoder doesn't write,
-so `controller.use_map` tries `0x2E 01 mapId ...` once when the published layout is refused or
-stays unanswered. The app log says which layout worked: note it here once it is known.
+so `0x2E 01 mapId ...` is tried too. `stored_map.use_map_tries` has the order, and the app log
+says what each try gave (`[maps] try n/m`): note here what worked, and leave out the others.
