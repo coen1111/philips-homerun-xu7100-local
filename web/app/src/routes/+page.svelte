@@ -79,7 +79,7 @@
 	}
 	async function doUseFloor(id: number) {
 		const r = await useFloor(id).catch(() => ({ ok: false, error: 'backend unreachable', zones: undefined }));
-		if (!r.ok) toast.error(`The map is not on the robot: ${r.error ?? 'unknown error'}`, { duration: 12000 });
+		if (!r.ok) toast.error(`The app could not put the map on the robot: ${r.error ?? 'unknown error'}`, { duration: 12000 });
 		else if (r.zones === 'missing') toast.warning('The robot loaded the map, but did not confirm its no-go zones and walls. Check them on the map and save them again.', { duration: 12000 });
 		else toast.success('The robot loaded the map, with its no-go zones and walls');
 		await loadFloors();

@@ -63,8 +63,8 @@ def parse_long(buf: bytes) -> tuple[int, bytes] | None:
 
 
 def encode_use_map(map_id: int, url: str, flag: bool = False) -> bytes:
-    """The command that makes the robot load a stored map: the id of the map's cloud
-    record and a link it can download the robot's map file from.
+    """The command that makes the robot load a stored map: the map's id and a link it can
+    download the map file from (which id and which file: stored_map.use_map_tries).
 
     The layout is that of Tuya's own encoder (@ray-js/robot-protocol, encodeUseMap0x2e).
     `flag` puts a 0x01 in front: this robot's voice command (0x34) needs one that Tuya's
@@ -75,7 +75,9 @@ def encode_use_map(map_id: int, url: str, flag: bool = False) -> bytes:
 
 
 def use_map_result(buf: bytes) -> bool | None:
-    """True/False from the robot's answer to encode_use_map; None when buf is no such answer."""
+    """True/False from the robot's answer to encode_use_map; None when buf is no such answer.
+    True only says that the robot took the command: an XU2000 without any map answered it to
+    a map it then did not load, so controller.use_map waits for proof."""
     fr = parse_long(buf)
     if not fr or fr[0] != USE_MAP_RESULT or not fr[1]:
         return None

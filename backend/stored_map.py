@@ -458,17 +458,50 @@ def floor_map_bytes(floor):
         return None
 
 
-def robot_map_link(floor):
-    """A link (valid about an hour, no login needed) from which the robot can download the
-    map file of a floor's newest upload. The link is a secret: never log or return it."""
+def _map_links(floor):
+    """{"robot_map", "app_map"} links (valid about an hour, no login needed) to the two files
+    of a floor's newest upload; app_map is left out when the cloud has none. The links are
+    secrets: never log or return them."""
     c, did = _cloud()
     r = c.get(f"/v1.0/users/sweepers/file/{did}/download?id={floor['id']}")
     if not r.get("success"):
         raise RuntimeError(f"the cloud gave no link for this map: {r.get('code')} {r.get('msg')}")
-    url = (r.get("result") or {}).get("robot_map")
-    if not isinstance(url, str) or not url.startswith("https://") or not url.isascii():
+    links = {k: u for k, u in (r.get("result") or {}).items()
+             if k in ("robot_map", "app_map") and isinstance(u, str) and u.startswith("https://") and u.isascii()}
+    if "robot_map" not in links:
         raise RuntimeError("the cloud holds no robot file for this map")
-    return url
+    return links
+
+
+def robot_map_number(floor):
+    """The number the robot itself gave this map: it is in the name of the file slot
+    (/tmp/mm_map_<number>_1.bin) and in the header of the map file."""
+    m = re.search(r"mm_map_(\d+)_", str(floor.get("slot") or ""))
+    if m:
+        return int(m.group(1))
+    b = floor_map_bytes(floor)
+    if not b or len(b) < 24:
+        raise ValueError("the map file of this floor is not available")
+    return parse_header(b)["map_id"]
+
+
+def use_map_tries(floor, every=False):
+    """What to send to make the robot load this floor's map, the most likely first, as
+    [{"id", "url", "flag", "what"}]; `what` is for the log and has no link in it.
+
+    Tuya's own panel sends a `mapId` that is not the `id` of the cloud record (it uses that
+    one to delete a map), so the robot's own number goes first. Sending the record id with
+    robot_map and without the flag is left out: an XU2000 answered "done" to it and still
+    had no map. `every` adds the guesses that are only fit for a robot without any map,
+    where a wrong file can't damage one."""
+    links = _map_links(floor)
+    number, record = robot_map_number(floor), floor["id"]
+    order = [(number, "robot_map", False), (number, "robot_map", True)]
+    if every:
+        order += [(number, "app_map", False), (number, "app_map", True), (record, "robot_map", True),
+                  (record, "app_map", False), (record, "app_map", True)]
+    return [{"id": i, "url": links[f], "flag": flag, "what": f"id {i}, {f}{', flag' if flag else ''}"}
+            for i, f, flag in order if f in links]
 
 
 def floor_overlays(floor):
