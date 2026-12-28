@@ -1,4 +1,4 @@
-import type { Fit, Wall, Zone } from './shapes';
+import type { Fit, Wall, Zone, ZoneShape } from './shapes';
 
 export type RobotState = {
 	source: 'robot' | 'sim';
@@ -60,7 +60,7 @@ export type Diagnostics = {
 	components: Record<string, string>;
 	toggles?: Record<string, { label: string; on: boolean }>;
 	settings?: Record<string, number>;
-	capabilities?: { model?: string; name?: string; fan_levels?: string[]; water_levels?: string[]; features?: string[] };
+	capabilities?: { model?: string; name?: string; fan_levels?: string[]; water_levels?: string[]; features?: string[]; zone_shapes?: ZoneShape[] };
 };
 
 export const diagnostics = () => fetch('api/diagnostics').then((r) => r.json() as Promise<Diagnostics>);

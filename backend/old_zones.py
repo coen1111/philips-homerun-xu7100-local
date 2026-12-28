@@ -32,6 +32,7 @@ TURN_STEP = 3         # degrees between two turns of the first search
 _NEAR = np.array([1.0, 0.8, 0.5, 0.25, 0.0], dtype=np.float32)   # worth of a wall 0, 1, 2, 3, more pixels away
 _ON_FLOOR = -0.3      # worth of an old wall in the middle of the new map's floor
 _KEY = re.compile(r"\d{1,20}_\d{1,12}")
+_SLOT = re.compile(r"mm_map_(\d+)_")   # the robot's number of a map, also in the map file's header
 _COPY = re.compile(r"(\d+)_(\d+)_robot_map\.bin")
 
 
@@ -53,15 +54,30 @@ def _copies():
 
 
 def _known_maps():
-    """{key: {"id", "time", "name"}} of every map upload in the cloud's list or on disk; the
-    name is None for a map that the cloud no longer lists."""
-    records = {r["id"]: r for r in stored_map.records()}
-    out = {f"{r['id']}_{r['time']}": r for r in records.values() if r["time"]}
-    for key in _copies():
-        rid, stamp = (int(v) for v in key.split("_"))
-        name = records[rid]["name"] if rid in records else None
-        out.setdefault(key, {"id": rid, "time": stamp, "name": name})
+    """{key: {"id", "time", "name"}} of every map upload in the cloud's list, hidden ones and
+    the older ones of a floor too, or on disk."""
+    records = []
+    for f in stored_map.floors() + stored_map.hidden_floors():
+        m = _SLOT.search(str(f.get("slot") or ""))
+        records += [{**r, "number": int(m[1]) if m else None} for r in f["records"] if r["time"]]
+    names = {r["id"]: r["name"] for r in records}
+    out = {f"{r['id']}_{r['time']}": r for r in records}
+    for key, path in _copies().items():
+        if key not in out:
+            rid, stamp = (int(v) for v in key.split("_"))
+            out[key] = {"id": rid, "time": stamp, "name": names.get(rid) or _name_before(records, path, stamp)}
     return out
+
+
+def _name_before(records, path, stamp):
+    """A name for a copy of a map that the cloud no longer lists (a new mapping run made it drop
+    three of them): that of the last older upload with the same map number, which is a floor's
+    own. None when there is none."""
+    with open(path, "rb") as f:
+        head = f.read(24)
+    number = stored_map.parse_header(head)["map_id"] if len(head) == 24 else None
+    older = [r for r in records if r["number"] is not None and r["number"] == number and r["time"] <= stamp]
+    return max(older, key=lambda r: r["time"])["name"] if older else None
 
 
 def _map_bytes(key, info):

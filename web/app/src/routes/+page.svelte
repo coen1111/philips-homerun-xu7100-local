@@ -340,7 +340,7 @@
 					</div>
 					<MapView {vec} bind:selected floors={floorList} {floorId} onfloor={switchFloor}
 						{hiddenFloors} onrenamefloor={doRenameFloor} ondeletefloor={doDeleteFloor} onrestorefloor={doRestoreFloor}
-						onoldmaps={doOldMaps} onoldzones={doOldZones} connected={!!s?.connected}
+						onoldmaps={doOldMaps} onoldzones={doOldZones} connected={!!s?.connected} zoneShapes={diag?.capabilities?.zone_shapes ?? ['rect']}
 						{activeFloorName} onsaveoverlays={doSaveOverlays} onsuggestion={doSuggestion}
 						onrename={ctxRename} onmerge={ctxMerge} onunmerge={doUnmerge}
 						onsplit={ctxSplit} onunsplit={ctxUnsplit} oncleanroom={ctxCleanRoom} />

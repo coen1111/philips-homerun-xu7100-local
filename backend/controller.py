@@ -249,6 +249,14 @@ class BaseBackend:
         "escape": "trapped, could not escape",
     }
 
+    # Robots that only take upright rectangles as no-go and no-mop zones. An XU2000 didn't take
+    # round zones (12 corners) or zones with free corners: it kept the zones it had (2026-12-28).
+    RECTANGLES_ONLY = ("XU2000",)
+
+    def zone_shapes(self) -> list[str]:
+        """The shapes of a zone this model takes: "rect", and maybe "oval" and "poly" (free corners)."""
+        return ["rect"] if any(m in MODEL for m in self.RECTANGLES_ONLY) else ["rect", "oval", "poly"]
+
     def capabilities(self) -> dict:
         """What this model supports, so the UI and HA only offer real controls."""
         return {
@@ -259,6 +267,7 @@ class BaseBackend:
             "fan_levels": _schema_values("fan"),
             "water_levels": _schema_values("water"),
             "modes": _schema_values("mode"),
+            "zone_shapes": self.zone_shapes(),
             "features": sorted(n for n, e in SCHEMA.items()
                                if isinstance(e, dict) and e.get("dp")),
         }

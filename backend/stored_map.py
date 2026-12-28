@@ -274,12 +274,6 @@ def hidden_floors():
     return _floor_lists()[1]
 
 
-def records():
-    """Every map upload in the cloud's list, the older ones of a floor and hidden ones too:
-    [{"id", "time", "name"}]."""
-    return [r for f in floors() + hidden_floors() for r in f["records"]]
-
-
 def _floor_lists(max_age=600):
     """(shown, hidden) floors, from the cache or the cloud's list."""
     if _floor_cache["data"] is not None and time.time() - _floor_cache["ts"] < max_age:

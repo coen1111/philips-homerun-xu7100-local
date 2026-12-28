@@ -3,8 +3,8 @@
 	import { ContextMenu } from 'bits-ui';
 	import { Scissors, Pencil, Combine, Split, Play, Ungroup, Undo2, Settings2 } from '@lucide/svelte';
 	import {
-		type Pt, type Zone, type Wall, type Fit, MAX_CORNERS, MIN_SIDE,
-		rectangle, oval, bigEnough, polygonProblem, budgetProblem, distance, clamp, place, clipZone, clipWall
+		type Pt, type Zone, type Wall, type Fit, type ZoneShape, MAX_CORNERS, MIN_SIDE,
+		rectangle, oval, bigEnough, polygonProblem, budgetProblem, distance, clamp, place, boxAround, clipZone, clipWall
 	} from '$lib/shapes';
 	import type { OldMap, OldCopy } from '$lib/api';
 
@@ -28,6 +28,7 @@
 		onoldmaps = async (_floor: number) => null,
 		onoldzones = async (_floor: number, _key: string) => null,
 		connected = false,
+		zoneShapes = ['rect'],
 		activeFloorName = null,
 		onsaveoverlays = async (_zones: Zone[], _walls: Wall[], _floor: number | null) => false,
 		onsuggestion = (_id: string, _action: 'apply' | 'dismiss') => {}
@@ -51,6 +52,7 @@
 		onoldmaps?: (floor: number) => Promise<OldMap[] | null>;
 		onoldzones?: (floor: number, key: string) => Promise<OldCopy | null>;
 		connected?: boolean;
+		zoneShapes?: ZoneShape[];
 		activeFloorName?: string | null;
 		onsaveoverlays?: (zones: Zone[], walls: Wall[], floor: number | null) => Promise<boolean>;
 		onsuggestion?: (id: string, action: 'apply' | 'dismiss') => void;
@@ -136,7 +138,6 @@
 
 	// ---- zone / wall editing (only on the floor the robot is on) ----
 	type Tool = 'nogo' | 'nomop' | 'wall' | 'erase' | 'move';
-	type Shape = 'rect' | 'oval' | 'poly';
 	const TOOLS: { id: Tool; label: string }[] = [
 		{ id: 'nogo', label: 'No-go zone' },
 		{ id: 'nomop', label: 'No-mop zone' },
@@ -144,7 +145,7 @@
 		{ id: 'erase', label: 'Delete' },
 		{ id: 'move', label: 'Move map' }
 	];
-	const SHAPES: { id: Shape; label: string }[] = [
+	const SHAPES: { id: ZoneShape; label: string }[] = [
 		{ id: 'rect', label: 'Rectangle' },
 		{ id: 'oval', label: 'Round' },
 		{ id: 'poly', label: 'Corners' }
@@ -152,7 +153,7 @@
 	let editing = $state(false);
 	let editFloor: number | null = null; // the floor the draft belongs to
 	let tool = $state<Tool>('nogo');
-	let shape = $state<Shape>('rect');
+	let shape = $state<ZoneShape>('rect');
 	let draftZones = $state<Zone[]>([]);
 	let draftWalls = $state<Wall[]>([]);
 	let history = $state<{ zones: Zone[]; walls: Wall[] }[]>([]);
@@ -195,7 +196,7 @@
 		untrack(() => { if (editing && id !== editFloor) stopEdit(); });
 	});
 	function pickTool(t: Tool) { tool = t; polyPts = []; drag = null; notice = ''; }
-	function pickShape(s: Shape) { shape = s; polyPts = []; drag = null; notice = ''; }
+	function pickShape(s: ZoneShape) { shape = s; polyPts = []; drag = null; notice = ''; }
 	/** A change to the draft that Undo can take back. */
 	function change(apply: () => void) {
 		history = [...history, $state.snapshot({ zones: draftZones, walls: draftWalls })];
@@ -253,7 +254,11 @@
 	let moved = $state(false); // by hand, so its match is no longer known
 	let ghostDrag: { id: number; last: Pt } | null = null;
 	let copyRun = 0; // an answer that comes after a cancel is not for us
-	const ghostZones = $derived(ghost ? ghost.zones.map((z): Zone => ({ mode: z.mode, px: place(z.px, ghost!.pivot, fit) })) : []);
+	const onlyBoxes = $derived(!zoneShapes.includes('poly'));
+	const ghostZones = $derived(ghost ? ghost.zones.map((z): Zone => {
+		const px = place(z.px, ghost!.pivot, fit);
+		return { mode: z.mode, px: onlyBoxes ? boxAround(px) : px };
+	}) : []);
 	const ghostWalls = $derived(ghost ? ghost.walls.map((w): Wall => {
 		const [a, b] = place([[w.px[0], w.px[1]], [w.px[2], w.px[3]]], ghost!.pivot, fit);
 		return { px: [a[0], a[1], b[0], b[1]] };
@@ -631,6 +636,9 @@
 							{:else if fit.match > 0}Only {Math.round(fit.match * 100)} % of the walls line up. Move or turn the old map until its yellow walls lie on the white walls of this map.
 							{:else}These maps can't be compared. Move and turn the old map until its yellow walls lie on the white walls of this map.{/if}
 						</span>
+						{#if onlyBoxes && ghost.zones.length}
+							<span class="text-muted-foreground">This robot only takes upright rectangles: a round or turned zone becomes the rectangle around it.</span>
+						{/if}
 						<div class="flex flex-wrap items-center gap-1">
 							<span class="mr-1 text-muted-foreground">Drag the old map, or</span>
 							{#each [['Left', '←', -1, 0, 0], ['Right', '→', 1, 0, 0], ['Up', '↑', 0, -1, 0], ['Down', '↓', 0, 1, 0], ['Turn left', '↺ 1°', 0, 0, -1], ['Turn right', '↻ 1°', 0, 0, 1], ['Quarter turn', '↻ 90°', 0, 0, 90]] as [name, sign, dx, dy, turn] (name)}
@@ -661,10 +669,10 @@
 					{/each}
 					<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" onclick={startCopy}>Copy from an old map…</button>
 				</div>
-				{#if isZoneTool}
+				{#if isZoneTool && zoneShapes.length > 1}
 					<div class="flex flex-wrap items-center gap-1">
 						<span class="mr-1 text-muted-foreground">Shape</span>
-						{#each SHAPES as s (s.id)}
+						{#each SHAPES.filter((s) => zoneShapes.includes(s.id)) as s (s.id)}
 							<button class="rounded-full px-3 py-1 ring-1 {shape === s.id ? 'bg-primary/20 ring-primary/40' : 'ring-border hover:bg-secondary'}"
 								aria-pressed={shape === s.id} onclick={() => pickShape(s.id)}>{s.label}</button>
 						{/each}

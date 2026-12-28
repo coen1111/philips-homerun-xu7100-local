@@ -1,10 +1,12 @@
 // Geometry for drawing the robot's no-go zones and virtual walls (map pixels).
 //
-// The robot takes a zone as a polygon of 3 to 12 corners and a wall as two points. The same limits
-// are enforced by the backend (server.py, _parse_overlays), which is the one that decides.
+// The robot takes a zone as a polygon of 3 to 12 corners and a wall as two points; some models only
+// take upright rectangles (capabilities.zone_shapes). The same limits are enforced by the backend (server.py, _parse_overlays), which is the one that decides.
 
 export type Pt = [number, number];
 export type Zone = { mode: number; px: Pt[] };
+/** How a zone can be drawn: a rectangle, a round shape, or corner by corner. */
+export type ZoneShape = 'rect' | 'oval' | 'poly';
 export type Wall = { px: [number, number, number, number] };
 
 /** Corners of a round shape: every 30 degrees. */
@@ -27,6 +29,12 @@ export function rectangle(a: Pt, b: Pt): Pt[] {
 		[r, d],
 		[l, d]
 	];
+}
+
+/** The smallest upright rectangle around some points. */
+export function boxAround(px: Pt[]): Pt[] {
+	const [xs, ys] = [px.map((p) => p[0]), px.map((p) => p[1])];
+	return rectangle([Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]);
 }
 
 /** An oval inside the box a-b, as a polygon. */

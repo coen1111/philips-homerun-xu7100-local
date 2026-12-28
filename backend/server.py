@@ -667,6 +667,13 @@ def _self_intersecting(px):
                for i in range(n) for j in range(i + 2, n) if not (i == 0 and j == n - 1))
 
 
+def _upright(corners):
+    """The four corners are those of a rectangle along the axes of the map."""
+    return len(corners) == 4 and all(
+        (a[0] == b[0]) != (a[1] == b[1]) and (a[0] == b[0]) != (b[0] == c[0])
+        for a, b, c in ((corners[i], corners[(i + 1) % 4], corners[(i + 2) % 4]) for i in range(4)))
+
+
 def _parse_overlays(b, hdr):
     """The zones and walls of a POST /api/overlays body, in command coordinates.
     ValueError says what is wrong. Only zones/walls that are present are returned."""
@@ -753,6 +760,11 @@ def api_overlays_set():
         zones, walls = _parse_overlays(b, hdr)
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
+    if zones and "poly" not in controller.zone_shapes():
+        # what the robot has already (drawn in another app) may stay as it is
+        known = [z["cmd"] for z in controller.live_overlays().get("zones") or []]
+        if any(not _upright(z["cmd"]) and z["cmd"] not in known for z in zones):
+            return jsonify({"ok": False, "error": "this robot only takes upright rectangles as zones"}), 400
     # check and write under the job lock: no job can start in between
     try:
         with controller.job_lock:
