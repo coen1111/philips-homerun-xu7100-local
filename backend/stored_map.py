@@ -458,6 +458,30 @@ def floor_map_bytes(floor):
         return None
 
 
+def robot_map_link(floor):
+    """A link (valid about an hour, no login needed) from which the robot can download the
+    map file of a floor's newest upload. The link is a secret: never log or return it."""
+    c, did = _cloud()
+    r = c.get(f"/v1.0/users/sweepers/file/{did}/download?id={floor['id']}")
+    if not r.get("success"):
+        raise RuntimeError(f"the cloud gave no link for this map: {r.get('code')} {r.get('msg')}")
+    url = (r.get("result") or {}).get("robot_map")
+    if not isinstance(url, str) or not url.startswith("https://") or not url.isascii():
+        raise RuntimeError("the cloud holds no robot file for this map")
+    return url
+
+
+def floor_overlays(floor):
+    """The zones and walls stored with a floor's map (frames.overlays shape); a map
+    without any gives empty lists. ValueError when there is no readable map file."""
+    import frames
+    b = floor_map_bytes(floor)
+    if not b or len(b) < 24:
+        raise ValueError("the map file of this floor is not available")
+    ov = frames.overlays(split_robot_map(b)[1])
+    return {k: ov.get(k) or [] for k in ("zones", "walls")}
+
+
 PIN_FILE = os.path.join(ROOT, "maps", "active_pin.json")
 EMPTY_PIN_S = 1800   # a note made while no zone or wall was left says little about the floor: short-lived
 

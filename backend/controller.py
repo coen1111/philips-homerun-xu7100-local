@@ -75,6 +75,8 @@ class BaseBackend:
         self._link_scan_at = None
         # last zones / walls the robot reported on DP 15 (frames.overlays shape)
         self._overlays = {"zones": None, "walls": None, "ts": 0.0}
+        # the robot's last answer to "use this stored map" (use_map)
+        self._map_answer = {"ok": None, "ts": 0.0}
         self._raw_b64 = None    # True when the robot reports raw DPs as base64
         # cleaning schedules from DP 32 (schedule.decode shape)
         self._schedules = {"max": 8, "schedules": None, "ts": 0.0}
@@ -94,12 +96,20 @@ class BaseBackend:
             return
         # answer in the encoding the robot reports in (the XU7100 uses hex)
         self._raw_b64 = kind == "b64"
+        self._note_map_answer(buf)
         ov = frames.overlays(buf)
         with self._lock:
             for k in ("zones", "walls"):
                 if ov[k] is not None:
                     self._overlays[k] = ov[k]
                     self._overlays["ts"] = time.time()
+
+    def _note_map_answer(self, buf):
+        import frames
+        ok = frames.use_map_result(buf)
+        if ok is not None:
+            with self._lock:
+                self._map_answer = {"ok": ok, "ts": time.time()}
 
     def _note_schedules(self, val, ts=None):
         import base64
@@ -520,6 +530,80 @@ class BaseBackend:
                     self._overlays[k] = want[k]
                     self._overlays["ts"] = time.time()
         return ok
+
+    USE_MAP_WAIT = 20.0   # seconds for the robot to fetch a map file and answer, per try
+    USE_MAP_PAUSE = 2.5   # between two tries, so a late answer to the first isn't taken for the second's
+
+    def use_map(self, map_id, url, wanted, timeout=None) -> dict:
+        """Make the robot load a stored map (it downloads the file from `url`), and wait
+        for its answer. `wanted` are the zones and walls stored with that map: a robot that
+        reports them after it reported something else has loaded it too, also when its
+        answer got lost. Call it with job_lock held, on an idle robot.
+
+        Tuya's published layout goes first. This robot needs an extra flag byte in another
+        command of the same family (custom_voice.encode_install), so when the first try is
+        refused or stays unanswered, that layout is tried once.
+        -> {"ok", "answer": True | False | None (none came), "layout": "plain" | "flag"}"""
+        import frames
+        from stored_map import same_overlays
+        dp = _schema_dp("command_trans")
+        if not dp:
+            return {"ok": False, "answer": None, "layout": None}
+        timeout = self.USE_MAP_WAIT if timeout is None else timeout
+
+        def on_wanted():
+            live = self.live_overlays()
+            return (live.get("zones") is not None and live.get("walls") is not None
+                    and same_overlays(wanted, live))
+
+        tell_tale = bool(wanted.get("zones") or wanted.get("walls")) and not on_wanted()
+        refused = False
+        for layout in ("plain", "flag"):
+            if layout == "flag":
+                time.sleep(self.USE_MAP_PAUSE)
+            sent = time.time()
+            self._write(dp, self._raw_value(frames.encode_use_map(map_id, url, flag=layout == "flag")))
+            answer = self._wait_map_answer(sent, timeout)
+            refused = refused or answer is False
+            if answer is None and tell_tale:
+                self.query_overlays()
+                time.sleep(min(2.0, timeout))
+                self._take_cloud_overlays(sent)
+                answer = True if on_wanted() else None
+            if answer:
+                return {"ok": True, "answer": True, "layout": layout}
+        return {"ok": False, "answer": False if refused else None, "layout": None}
+
+    def _wait_map_answer(self, sent, timeout):
+        """True/False from the robot's answer after `sent`, None when none came. The LAN
+        poll doesn't always pass a DP 15 report on; the cloud has it moments later."""
+        import frames
+        end, next_cloud = sent + timeout, sent + 3
+        while time.time() < end:
+            with self._lock:
+                got = dict(self._map_answer)
+            if got["ts"] >= sent:
+                return got["ok"]
+            if time.time() >= next_cloud:
+                p = self._cloud_dp("command_trans", sent, timeout=max(1.0, end - time.time()))
+                buf = frames.decode_raw(p["value"]) if p else None
+                ok = frames.use_map_result(buf) if buf else None
+                if ok is not None:
+                    return ok
+                next_cloud = time.time() + 3
+            time.sleep(min(0.5, timeout / 10))
+        return None
+
+    def _take_cloud_overlays(self, since):
+        """Take over the zones/walls of the robot's last cloud report, if newer than `since`."""
+        ov = self._cloud_overlays(since, timeout=8)
+        if not ov:
+            return
+        with self._lock:
+            for k in ("zones", "walls"):
+                if ov[k] is not None:
+                    self._overlays[k] = ov[k]
+                    self._overlays["ts"] = max(self._overlays["ts"], ov["ts"])
 
     def refresh_overlays(self, max_age=600):
         """Take the robot's zones/walls from its last cloud report when ours are

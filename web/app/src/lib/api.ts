@@ -104,6 +104,9 @@ export const selectFloor = (id: number) => post('api/floors/select', { id });
 export const renameFloor = (id: number, name: string) => postJson('api/floors/rename', { id, name }) as Promise<FloorChange>;
 export const deleteFloor = (id: number) => postJson('api/floors/delete', { id, confirm: true }) as Promise<FloorChange>;
 export const restoreFloor = (id: number) => postJson('api/floors/restore', { id }) as Promise<FloorChange>;
+// make the robot load a stored map (it replaces the one it has); takes up to a minute
+export const useFloor = (id: number) =>
+	postJson('api/floors/use', { id, confirm: true }) as Promise<{ ok: boolean; error?: string; zones?: 'loaded' | 'sent' | 'missing' }>;
 // replace the robot's zones/walls on the floor it is on (map pixel coordinates)
 export const saveOverlays = (floor: number, zones: unknown[], walls: unknown[]) =>
 	fetch('api/overlays', { method: 'POST', headers: { 'content-type': 'application/json' },
