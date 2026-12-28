@@ -55,6 +55,7 @@ Key modules:
 - `backend/voice_studio.py` and `backend/custom_voice.py` build and install voice packs.
 - `backend/room_overrides.py` stores your renames and merges locally, since the robot will not apply those over the LAN.
 - `backend/map_vector.py` traces room outlines from the raster.
+- `backend/old_zones.py` lines an old map up with a new one, to copy its no-go zones and walls.
 - `backend/tuya_cloud.py` signs and calls the Tuya cloud OpenAPI for the stored map.
 
 The command protocol, datapoint map, and voice frame format are documented in [docs/COMMAND_PROTOCOL.md](docs/COMMAND_PROTOCOL.md).

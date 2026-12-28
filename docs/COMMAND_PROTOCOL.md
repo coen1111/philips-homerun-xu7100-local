@@ -188,7 +188,7 @@ schedules, switching one off and on, adding and deleting a whole-floor schedule.
 
 See backend/frames.py. The XU2000 only acts on base64 values; hex is ignored.
 
-## Use a stored map — DP 15, 0xAB family, cmd 0x2E set / 0x2F result — NOT YET VERIFIED
+## Use a stored map — DP 15, 0xAB family, cmd 0x2E / 0x2F — DOES NOT BRING A MAP BACK
 
 ```
 ab 00 | len(body):4BE | body | chk      chk = sum(body) & 0xFF
@@ -196,21 +196,20 @@ body  = 0x2E + mapId(4BE) + urlLen(4BE) + url(ascii)
 answer: 0x2F + ret    ret 1 = the robot took the command, NOT that it has the map
 ```
 
-Layout from Tuya's published encoder (npm `@ray-js/robot-protocol`, `encodeUseMap0x2e`);
-`frames.encode_use_map` gives the same bytes.
+Layout from Tuya's published encoder (npm `@ray-js/robot-protocol`, `encodeUseMap0x2e`), meant to
+make the robot download a stored map. It does not on the XU2000. Tried on 2026-12-28 after a factory
+reset, with 0 maps on the robot:
 
-Tried on an XU2000 without any map (2026-12-28, after a factory reset): `mapId` = the id of the
-cloud record, `url` = the record's `robot_map`. The robot answered ret 1 within seconds, twice,
-but kept reporting 0 maps (DP 108), map id "10000" (DP 110) and no zones. So the answer proves
-nothing: `controller.use_map` waits until DP 108, DP 110 or the zones change.
+- `mapId` = the robot's own number of the map (`extend`: `/tmp/mm_map_<number>_1.bin`, also bytes 1-2
+  of the map file) and the id of the cloud record; `url` = the record's `robot_map` and its `app_map`;
+  with and without a leading 0x01 byte, which this robot's voice command (0x34) needs. All seven
+  combinations were answered with ret 1, and DP 108 (`map_num`) stayed 0, DP 110 (`map_id`) "10000".
+- The robot never fetches the link: no DNS lookup for a made-up host name and no request in the log of
+  a server on the LAN, for four different map ids. (Not checked with a request of our own that this
+  server logs such a path.)
+- With the 0x01 byte it goes on to report `4D 01 00002710`, "the map in use is 10000"; without it, it
+  reports its walls and zones again. So 0x2E probably only picks one of the maps that the robot has.
 
-What Tuya's own panel sends (its robot vacuum codelab, "Use Map"): a `mapId` that is another
-field than the `id` it deletes a map with, and a link to `robotUseFile`, another file than the
-one it draws. The likely `mapId` is the robot's own number: it is in the slot name in the cloud
-list (`extend`: `/tmp/mm_map_<number>_1.bin`) and in bytes 1-2 of the map file's header.
-Which of the cloud API's two files is `robotUseFile` is not known: `robot_map` by its name, but
-that is also the one that can be drawn (layout and zones).
-
-This robot's voice command (0x34) needs a leading flag byte that Tuya's encoder doesn't write,
-so `0x2E 01 mapId ...` is tried too. `stored_map.use_map_tries` has the order, and the app log
-says what each try gave (`[maps] try n/m`): note here what worked, and leave out the others.
+Version 0.5 of this backend had a "put this map on the robot" function on top of it; it was taken out
+again. After a reset the robot has to map the home again, and `old_zones.py` copies the zones and
+walls of the old map onto the new one.

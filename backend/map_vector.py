@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 BG_VALUES = {243, 255}
+FIRST_SPECIAL = 240   # from here on a pixel value is a marker, not a room
 
 
 def _header(b):
@@ -56,6 +57,14 @@ def _classify(v, valid_rooms=None):
     if v % 4 in (1, 3):
         return ("wall", None)
     return ("wall", None)
+
+
+def _sides(x, y):
+    """The four neighbours of a pixel, each with the edge between the two."""
+    return ((0, -1, ((x, y), (x + 1, y))),
+            (0, 1, ((x, y + 1), (x + 1, y + 1))),
+            (-1, 0, ((x, y), (x, y + 1))),
+            (1, 0, ((x + 1, y), (x + 1, y + 1))))
 
 
 def _rings_from_edges(edges):
@@ -178,10 +187,7 @@ def build(robot_map_bytes, path_points=None, splits=None):
             room_pixels[rid] += 1
             sum_x[rid] += x
             sum_y[rid] += y
-            for dx, dy, e in ((0, -1, ((x, y), (x + 1, y))),
-                              (0, 1, ((x, y + 1), (x + 1, y + 1))),
-                              (-1, 0, ((x, y), (x, y + 1))),
-                              (1, 0, ((x + 1, y), (x + 1, y + 1)))):
+            for dx, dy, e in _sides(x, y):
                 if erid(x + dx, y + dy) != rid:
                     a, b = e
                     room_edges[rid].add((a, b))
@@ -221,6 +227,22 @@ def build(robot_map_bytes, path_points=None, splits=None):
             },
         })
 
+    # A map without a room table (a fresh one can be) has floor that belongs to no room:
+    # outline it as one shape, or there is nothing to see.
+    open_floor = []
+    if not lay.rooms:
+        edges = set()
+        def is_floor(x, y):
+            v = val(x, y)
+            return v % 4 == 0 and v < FIRST_SPECIAL
+        for y in range(h):
+            for x in range(w):
+                if is_floor(x, y):
+                    for dx, dy, e in _sides(x, y):
+                        if not is_floor(x + dx, y + dy):
+                            edges.add(e)
+        open_floor = [_simplify(r) for r in _rings_from_edges(edges)]
+
     res = hdr["resolution_cm"]
     out = {
         "ok": True,
@@ -230,6 +252,7 @@ def build(robot_map_bytes, path_points=None, splits=None):
         "origin": [hdr["origin_x"], hdr["origin_y"]],
         "map_id": hdr["map_id"],
         "rooms": rooms,
+        "open_floor": open_floor,
         "walls": wall_cells,
         # charger in pixel space: pile is world*10, origin is world*10
         # floors without a dock (multi-floor maps) report the pile at 0,0

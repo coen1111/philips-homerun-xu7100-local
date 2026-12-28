@@ -3,9 +3,10 @@
 	import { ContextMenu } from 'bits-ui';
 	import { Scissors, Pencil, Combine, Split, Play, Ungroup, Undo2, Settings2 } from '@lucide/svelte';
 	import {
-		type Pt, type Zone, type Wall, MAX_CORNERS, MIN_SIDE,
-		rectangle, oval, bigEnough, polygonProblem, budgetProblem, distance, clamp
+		type Pt, type Zone, type Wall, type Fit, MAX_CORNERS, MIN_SIDE,
+		rectangle, oval, bigEnough, polygonProblem, budgetProblem, distance, clamp, place, clipZone, clipWall
 	} from '$lib/shapes';
+	import type { OldMap, OldCopy } from '$lib/api';
 
 	let {
 		vec = null,
@@ -24,7 +25,8 @@
 		onrenamefloor = async (_id: number, _name: string) => false,
 		ondeletefloor = async (_id: number) => false,
 		onrestorefloor = (_id: number) => {},
-		onusefloor = async (_id: number) => false,
+		onoldmaps = async (_floor: number) => null,
+		onoldzones = async (_floor: number, _key: string) => null,
 		connected = false,
 		activeFloorName = null,
 		onsaveoverlays = async (_zones: Zone[], _walls: Wall[], _floor: number | null) => false,
@@ -46,7 +48,8 @@
 		onrenamefloor?: (id: number, name: string) => Promise<boolean>;
 		ondeletefloor?: (id: number) => Promise<boolean>;
 		onrestorefloor?: (id: number) => void;
-		onusefloor?: (id: number) => Promise<boolean>;
+		onoldmaps?: (floor: number) => Promise<OldMap[] | null>;
+		onoldzones?: (floor: number, key: string) => Promise<OldCopy | null>;
 		connected?: boolean;
 		activeFloorName?: string | null;
 		onsaveoverlays?: (zones: Zone[], walls: Wall[], floor: number | null) => Promise<boolean>;
@@ -158,9 +161,10 @@
 	let hoverPt = $state<Pt | null>(null);
 	let notice = $state('');
 	let saving = $state(false);
+	let copying = $state<'' | 'loading' | 'choose' | 'place'>(''); // the steps of copying the zones of an old map
 	const isZoneTool = $derived(tool === 'nogo' || tool === 'nomop');
-	const dragDraws = $derived(editing && (tool === 'wall' || (isZoneTool && shape !== 'poly')));
-	const cornerTaps = $derived(editing && isZoneTool && shape === 'poly');
+	const dragDraws = $derived(editing && !copying && (tool === 'wall' || (isZoneTool && shape !== 'poly')));
+	const cornerTaps = $derived(editing && !copying && isZoneTool && shape === 'poly');
 	const budget = $derived(editing ? budgetProblem(draftZones, draftWalls) : null);
 
 	function startEdit() {
@@ -175,6 +179,7 @@
 	}
 	function stopEdit() {
 		editing = false; drag = null; polyPts = []; hoverPt = null; notice = '';
+		stopCopy();
 	}
 	async function saveEdit() {
 		if (vec?.floor_id !== editFloor) { notice = 'The map changed while you were editing; start again.'; return; }
@@ -237,6 +242,68 @@
 		hoverPt = null;
 		change(() => (draftZones = [...draftZones, { mode: zoneMode(), px }]));
 	}
+
+	// ---- copying the zones and walls of an old map: choose it, lay it on this one, take them over ----
+	const GHOST = '#facc15';
+	const GOOD_MATCH = 0.8; // homes that only look alike reach about 0.7
+	let oldList = $state<OldMap[]>([]);
+	let ghost = $state.raw<OldCopy | null>(null);
+	let fit = $state<Fit>({ angle: 0, dx: 0, dy: 0, match: 0 });
+	let fitNo = $state(0); // which of the proposed positions
+	let moved = $state(false); // by hand, so its match is no longer known
+	let ghostDrag: { id: number; last: Pt } | null = null;
+	let copyRun = 0; // an answer that comes after a cancel is not for us
+	const ghostZones = $derived(ghost ? ghost.zones.map((z): Zone => ({ mode: z.mode, px: place(z.px, ghost!.pivot, fit) })) : []);
+	const ghostWalls = $derived(ghost ? ghost.walls.map((w): Wall => {
+		const [a, b] = place([[w.px[0], w.px[1]], [w.px[2], w.px[3]]], ghost!.pivot, fit);
+		return { px: [a[0], a[1], b[0], b[1]] };
+	}) : []);
+	const ghostOutline = $derived(ghost ? ghost.outline.map(([x, y]) => `M${x} ${y}h1v1h-1z`).join('') : '');
+	const oldName = (m: { name: string | null }) => m.name ?? 'Map that is no longer in the cloud';
+	const onDate = (time: number) => new Date(time * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+	const counted = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
+	function stopCopy() { copying = ''; ghost = null; ghostDrag = null; copyRun++; }
+	async function startCopy() {
+		if (editFloor == null) return;
+		polyPts = []; drag = null; notice = '';
+		copying = 'loading';
+		const run = ++copyRun;
+		const maps = await onoldmaps(editFloor);
+		if (run !== copyRun) return;
+		if (!maps) { stopCopy(); return; }
+		if (!maps.length) { stopCopy(); notice = 'There is no other map with zones or walls to copy from.'; return; }
+		oldList = maps;
+		copying = 'choose';
+	}
+	async function chooseOld(m: OldMap) {
+		if (editFloor == null) return;
+		copying = 'loading';
+		const run = ++copyRun;
+		const copy = await onoldzones(editFloor, m.key);
+		if (run !== copyRun) return;
+		if (!copy?.fits.length) { copying = 'choose'; return; }
+		ghost = copy;
+		takeFit(0);
+		setView(1, [0, 0]);
+		copying = 'place';
+	}
+	function takeFit(n: number) { fitNo = n; fit = { ...ghost!.fits[n] }; moved = false; notice = ''; }
+	function nudge(dx: number, dy: number, turn = 0) {
+		fit = { ...fit, dx: fit.dx + dx, dy: fit.dy + dy, angle: fit.angle + turn };
+		moved = true;
+		notice = '';
+	}
+	/** The old zones and walls join the drawing; nothing is on the robot before Save. */
+	function takeOver() {
+		const zones = ghostZones.flatMap((z) => { const px = clipZone(z.px, vec.width, vec.height); return px ? [{ mode: z.mode, px }] : []; });
+		const walls = ghostWalls.flatMap((w) => { const px = clipWall(w.px, vec.width, vec.height); return px ? [{ px }] : []; });
+		const lost = ghostZones.length + ghostWalls.length - zones.length - walls.length;
+		if (!zones.length && !walls.length) { notice = 'None of the old zones and walls lie on this map: move or turn the old map first.'; return; }
+		change(() => { draftZones = [...draftZones, ...zones]; draftWalls = [...draftWalls, ...walls]; });
+		stopCopy();
+		tool = 'move';
+		notice = `${lost ? `${lost} outside this map ${lost === 1 ? 'was' : 'were'} left out. ` : ''}Check the copied zones and walls, then choose Save to robot.`;
+	}
 	const shownZones = $derived(editing ? draftZones : (vec?.no_go_zones ?? []));
 	const shownWalls = $derived(editing ? draftWalls : (vec?.virtual_walls ?? []));
 	const zoneCount = (mode: number) => (vec?.no_go_zones ?? []).filter((z: any) => (z.mode === 2) === (mode === 2)).length;
@@ -266,6 +333,12 @@
 		pointers.set(e.pointerId, [e.clientX, e.clientY]);
 		if (pointers.size >= 2) { startPinch(); return; }
 		if (pointers.size > 2) return;
+		if (ghost && !middle) {
+			const at = toUser(e.clientX, e.clientY);
+			if (at) ghostDrag = { id: e.pointerId, last: at };
+			svgEl?.setPointerCapture(e.pointerId);
+			return;
+		}
 		if (dragDraws && !middle) {
 			const p = toMap(e);
 			if (!p) return;
@@ -279,6 +352,11 @@
 	function onMove(e: PointerEvent) {
 		if (pointers.has(e.pointerId)) pointers.set(e.pointerId, [e.clientX, e.clientY]);
 		if (pinch && pointers.size >= 2) { updatePinch(); return; }
+		if (ghostDrag && ghostDrag.id === e.pointerId) {
+			const at = toUser(e.clientX, e.clientY);
+			if (at) { nudge(at[0] - ghostDrag.last[0], at[1] - ghostDrag.last[1]); ghostDrag.last = at; }
+			return;
+		}
 		if (drag && drag.id === e.pointerId) {
 			const p = toMap(e);
 			if (p) drag = { ...drag, b: p };
@@ -305,6 +383,7 @@
 			if (pointers.size < 2) pinch = null;
 			return;
 		}
+		if (ghostDrag?.id === e.pointerId) { ghostDrag = null; return; }
 		if (drag && drag.id === e.pointerId) { finishDrag(); return; }
 		if (press && press.id === e.pointerId) {
 			const tap = !press.moved && !press.middle;
@@ -315,11 +394,13 @@
 	function onCancel(e: PointerEvent) {
 		pointers.delete(e.pointerId);
 		if (drag?.id === e.pointerId) drag = null;
+		if (ghostDrag?.id === e.pointerId) ghostDrag = null;
 		if (press?.id === e.pointerId) press = null;
 		if (pointers.size < 2) pinch = null;
 	}
 	function startPinch() {
 		drag = null;
+		ghostDrag = null;
 		press = null;
 		const [p, q] = [...pointers.values()];
 		pinch = { dist: distance(p, q), mid: [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2] };
@@ -346,35 +427,25 @@
 	// the page scrolls under a finger on the map only while nothing is drawn or zoomed
 	const touchAction = $derived(editing || zoom > 1 ? 'none' : 'pan-y pinch-zoom');
 	const cursor = $derived(
-		splitting != null || dragDraws || cornerTaps ? 'crosshair' : zoom > 1 || (editing && tool === 'move') ? 'grab' : 'default'
+		ghost ? 'move' : splitting != null || dragDraws || cornerTaps ? 'crosshair' : zoom > 1 || (editing && tool === 'move') ? 'grab' : 'default'
 	);
 
-	// ---- the maps (floors): rename, put on the robot, delete ----
+	// ---- the maps (floors): rename, delete ----
 	let managing = $state(false);
 	let nameDraft = $state('');
 	let confirmDelete = $state(false);
-	let confirmUse = $state(false);
-	let sendingMap = $state(false);
 	let busyFloor = $state(false);
 	const shownFloor = $derived(floors.find((f) => f.id === floorId) ?? null);
 	const shownName = $derived(shownFloor?.name ?? '');
 	$effect(() => {
 		nameDraft = shownName;
 		confirmDelete = false;
-		confirmUse = false;
 	});
 	const robotOnShown = $derived(!!vec?.active);
 	async function renameFloor() {
 		if (!shownFloor || busyFloor || !nameDraft.trim()) return;
 		busyFloor = true;
 		try { await onrenamefloor(shownFloor.id, nameDraft.trim()); } finally { busyFloor = false; }
-	}
-	async function putOnRobot() {
-		if (!shownFloor || busyFloor) return;
-		busyFloor = sendingMap = true;
-		try {
-			if (await onusefloor(shownFloor.id)) managing = false;
-		} finally { busyFloor = sendingMap = false; confirmUse = false; }
 	}
 	async function deleteFloor() {
 		if (!shownFloor || busyFloor) return;
@@ -464,7 +535,7 @@
 						onclick={() => f.id !== floorId && onfloor(f.id)}>{f.name}</button>
 				{/each}
 				<button class="ml-1 flex items-center gap-1 rounded-full px-2.5 py-1 ring-1 ring-border hover:bg-secondary"
-					aria-expanded={managing} title="Rename a map, put it on the robot, or delete it" onclick={() => (managing = !managing)}>
+					aria-expanded={managing} title="Rename or delete a map" onclick={() => (managing = !managing)}>
 					<Settings2 class="size-3.5" /> Maps
 				</button>
 			</div>
@@ -480,27 +551,9 @@
 								disabled={busyFloor || !nameDraft.trim() || nameDraft.trim() === shownName}>Rename</button>
 						</form>
 						<div class="flex flex-wrap items-center gap-2">
-							{#if !confirmUse}
-								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary disabled:opacity-40"
-									disabled={busyFloor || !connected} onclick={() => { confirmUse = true; confirmDelete = false; }}>
-									Put this map on the robot…</button>
-								{#if !connected}
-									<span class="text-muted-foreground">The robot is not connected.</span>
-								{:else if robotOnShown}
-									<span class="text-muted-foreground">The robot already uses this map.</span>
-								{/if}
-							{:else}
-								<span>Is the robot on “{shownFloor.name}” now? This replaces the map it has loaded.</span>
-								<button class="rounded-full bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50" disabled={busyFloor} onclick={putOnRobot}>
-									{sendingMap ? 'Sending… (up to two minutes)' : 'Yes, put it on the robot'}</button>
-								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" disabled={busyFloor}
-									onclick={() => (confirmUse = false)}>Cancel</button>
-							{/if}
-						</div>
-						<div class="flex flex-wrap items-center gap-2">
 							{#if !confirmDelete}
 								<button class="rounded-full px-3 py-1 text-red-400 ring-1 ring-red-400/40 hover:bg-red-400/10 disabled:opacity-40"
-									disabled={busyFloor || robotOnShown || floors.length < 2} onclick={() => { confirmDelete = true; confirmUse = false; }}>
+									disabled={busyFloor || robotOnShown || floors.length < 2} onclick={() => (confirmDelete = true)}>
 									Delete this map…</button>
 								{#if robotOnShown}
 									<span class="text-muted-foreground">The robot is on this map: show another floor to delete it.</span>
@@ -556,15 +609,57 @@
 						<span class="text-muted-foreground">The robot is on {activeFloorName}; zones can be edited on that floor.</span>
 					{:else if connected && floors.length}
 						<span class="text-muted-foreground">The app can't tell which map the robot has, so zones can't be edited yet.
-							If this is the floor the robot is on, choose Maps, then “Put this map on the robot”.</span>
+							After a reset the robot has to make a new map first: Care, then “Map the home”.</span>
 					{/if}
 				</div>
+			{:else if copying}
+				<div class="flex flex-col gap-1.5 rounded-lg border border-border bg-secondary/30 px-3 py-2">
+					{#if copying === 'loading'}
+						<span class="text-muted-foreground" role="status">Reading the old maps…</span>
+					{:else if copying === 'choose'}
+						<span>Copy the zones and walls of which old map?</span>
+						{#each oldList as m (m.key)}
+							<button class="flex flex-wrap gap-x-2 rounded-md px-3 py-1.5 text-left ring-1 ring-border hover:bg-secondary" onclick={() => chooseOld(m)}>
+								<span class="font-medium">{oldName(m)}</span>
+								<span class="text-muted-foreground">{onDate(m.time)} · {counted(m.zones, 'zone')}, {counted(m.walls, 'wall')}</span>
+							</button>
+						{/each}
+					{:else if ghost}
+						<span role="status">
+							{#if moved}You moved the old map: check that its yellow walls lie on the white walls of this map.
+							{:else if fit.match >= GOOD_MATCH}The walls of the old map (yellow) line up with this map for {Math.round(fit.match * 100)} %. Check it before you go on.
+							{:else if fit.match > 0}Only {Math.round(fit.match * 100)} % of the walls line up. Move or turn the old map until its yellow walls lie on the white walls of this map.
+							{:else}These maps can't be compared. Move and turn the old map until its yellow walls lie on the white walls of this map.{/if}
+						</span>
+						<div class="flex flex-wrap items-center gap-1">
+							<span class="mr-1 text-muted-foreground">Drag the old map, or</span>
+							{#each [['Left', '←', -1, 0, 0], ['Right', '→', 1, 0, 0], ['Up', '↑', 0, -1, 0], ['Down', '↓', 0, 1, 0], ['Turn left', '↺ 1°', 0, 0, -1], ['Turn right', '↻ 1°', 0, 0, 1], ['Quarter turn', '↻ 90°', 0, 0, 90]] as [name, sign, dx, dy, turn] (name)}
+								<button class="rounded-full px-2.5 py-1 ring-1 ring-border hover:bg-secondary" aria-label={String(name)} title={String(name)}
+									onclick={() => nudge(Number(dx), Number(dy), Number(turn))}>{sign}</button>
+							{/each}
+							{#if ghost.fits.length > 1}
+								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary"
+									onclick={() => takeFit((fitNo + 1) % ghost!.fits.length)}>Try another position ({fitNo + 1}/{ghost.fits.length})</button>
+							{/if}
+						</div>
+					{/if}
+					<div class="flex flex-wrap items-center gap-1">
+						{#if ghost && copying === 'place'}
+							<button class="rounded-full bg-primary px-3 py-1 text-primary-foreground" onclick={takeOver}>Copy these zones</button>
+						{/if}
+						<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" onclick={stopCopy}>Cancel copying</button>
+					</div>
+				</div>
+				{#if notice}
+					<p class="rounded-md bg-amber-500/10 px-2 py-1 text-amber-300" role="status">{notice}</p>
+				{/if}
 			{:else}
 				<div class="flex flex-wrap items-center gap-1">
 					{#each TOOLS as t (t.id)}
 						<button class="rounded-full px-3 py-1 ring-1 {tool === t.id ? 'bg-primary/20 ring-primary/40' : 'ring-border hover:bg-secondary'}"
 							aria-pressed={tool === t.id} onclick={() => pickTool(t.id)}>{t.label}</button>
 					{/each}
+					<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" onclick={startCopy}>Copy from an old map…</button>
 				</div>
 				{#if isZoneTool}
 					<div class="flex flex-wrap items-center gap-1">
@@ -618,6 +713,9 @@
 							shape-rendering="geometricPrecision"
 							onpointerdown={onDown} onpointermove={onMove} onpointerup={onUp} onpointercancel={onCancel}>
 							<g bind:this={gEl}>
+								{#if vec.open_floor?.length}
+									<path d={ringPath(vec.open_floor)} fill="#94a3b8" fill-opacity="0.35" fill-rule="evenodd" style="pointer-events:none" />
+								{/if}
 								{#each vec.rooms as room (room.id)}
 									{@const colour = PALETTE[(room.group ?? room.id) % PALETTE.length]}
 									{@const isSel = selected.has(room.id)}
@@ -633,8 +731,9 @@
 										onmouseleave={() => (hovered = null)} />
 								{/each}
 
-								{#if layers.walls}
-									<g fill="#0f172a" fill-opacity="0.85" style="pointer-events:none">
+								{#if layers.walls || ghost}
+									<!-- bright while an old map is laid over them, to compare the two -->
+									<g fill={ghost ? '#ffffff' : '#0f172a'} fill-opacity={ghost ? 1 : 0.85} style="pointer-events:none">
 										{#each vec.walls as w}<rect x={w[0]} y={w[1]} width="1" height="1" />{/each}
 									</g>
 								{/if}
@@ -663,6 +762,20 @@
 										{/each}
 									{/if}
 								</g>
+								<!-- an old map laid on this one, to copy its zones and walls -->
+								{#if ghost}
+									<g style="pointer-events:none">
+										<path d={ghostOutline} fill={GHOST} fill-opacity="0.8"
+											transform={`translate(${fit.dx} ${fit.dy}) rotate(${fit.angle} ${ghost.pivot[0]} ${ghost.pivot[1]})`} />
+										{#each ghostZones as z}
+											{@const col = z.mode === 2 ? NOMOP : NOGO}
+											<polygon points={points(z.px)} fill={col} fill-opacity="0.3" stroke={GHOST} stroke-width="0.8" stroke-dasharray="2 1.5" />
+										{/each}
+										{#each ghostWalls as w}
+											<line x1={w.px[0]} y1={w.px[1]} x2={w.px[2]} y2={w.px[3]} stroke={NOGO} stroke-width="2" stroke-dasharray="2 1.5" />
+										{/each}
+									</g>
+								{/if}
 								<!-- where it got stuck, and zones suggested from repeats -->
 								{#if layers.stuck}
 									<g style="pointer-events:none">

@@ -25,6 +25,7 @@ import requests
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STORE = os.path.join(ROOT, "maps", "stored")
+OLD = os.path.join(ROOT, "maps", "old")   # earlier uploads whose zones the cloud no longer has (_drop_older_copies)
 STATIC = os.path.join(ROOT, "web", "static")
 
 
@@ -80,16 +81,44 @@ def _download_map(map_id, stamp=None):
         with open(_store_path(map_id, key, stamp), "wb") as f:
             f.write(blob)
         out[key] = blob
-    if stamp:   # drop older copies of this record (never newer ones)
-        for name in os.listdir(STORE):
-            parts = name.split("_")
-            if (name.startswith(f"{map_id}_") and len(parts) > 2 and parts[1].isdigit()
-                    and int(parts[1]) < int(stamp)):
-                try:
-                    os.remove(os.path.join(STORE, name))
-                except OSError:
-                    pass
+    if stamp:
+        _drop_older_copies(map_id, stamp, out["robot_map"])
     return out
+
+
+def _has_overlays(blob):
+    """The map file has no-go zones or virtual walls in it."""
+    import frames
+    try:
+        ov = frames.overlays(split_robot_map(blob)[1])
+    except Exception:   # not a map
+        return False
+    return bool(ov.get("zones") or ov.get("walls"))
+
+
+def _drop_older_copies(map_id, stamp, robot_map):
+    """Remove the older copies of a record (never newer ones). A robot_map with zones or
+    walls goes to OLD instead when the new upload has none: a robot that mapped the home
+    again can put its new map in the same record, and this copy is then the only one left
+    to copy the zones from (old_zones)."""
+    lost = not _has_overlays(robot_map)
+    for name in os.listdir(STORE):
+        parts = name.split("_")
+        if not (name.startswith(f"{map_id}_") and len(parts) > 2 and parts[1].isdigit()
+                and int(parts[1]) < int(stamp)):
+            continue
+        path = os.path.join(STORE, name)
+        try:
+            if lost and name.endswith("_robot_map.bin"):
+                with open(path, "rb") as f:
+                    keep = _has_overlays(f.read())
+                if keep:
+                    os.makedirs(OLD, exist_ok=True)
+                    os.replace(path, os.path.join(OLD, name))
+                    continue
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def latest_route():
@@ -245,6 +274,12 @@ def hidden_floors():
     return _floor_lists()[1]
 
 
+def records():
+    """Every map upload in the cloud's list, the older ones of a floor and hidden ones too:
+    [{"id", "time", "name"}]."""
+    return [r for f in floors() + hidden_floors() for r in f["records"]]
+
+
 def _floor_lists(max_age=600):
     """(shown, hidden) floors, from the cache or the cloud's list."""
     if _floor_cache["data"] is not None and time.time() - _floor_cache["ts"] < max_age:
@@ -261,7 +296,9 @@ def _floor_lists(max_age=600):
         local = next((local_names[r["id"]] for r in recs if r["id"] in local_names), None)
         floor = {"id": recs[0]["id"], "name": local or recs[0].get("file_name") or str(recs[0]["id"]),
                  "time": recs[0].get("time"), "cloud_name": recs[0].get("file_name") or "", "slot": slot,
-                 "records": [{"id": r["id"], "time": r.get("time")} for r in recs]}
+                 "records": [{"id": r["id"], "time": r.get("time"),
+                              "name": local_names.get(r["id"]) or r.get("file_name") or str(r["id"])}
+                             for r in recs]}
         (gone if any(r["id"] in hidden for r in recs) else shown).append(floor)
     shown.sort(key=lambda f: f["name"])
     gone.sort(key=lambda f: f["name"])
@@ -456,63 +493,6 @@ def floor_map_bytes(floor):
             return f.read()
     except FileNotFoundError:
         return None
-
-
-def _map_links(floor):
-    """{"robot_map", "app_map"} links (valid about an hour, no login needed) to the two files
-    of a floor's newest upload; app_map is left out when the cloud has none. The links are
-    secrets: never log or return them."""
-    c, did = _cloud()
-    r = c.get(f"/v1.0/users/sweepers/file/{did}/download?id={floor['id']}")
-    if not r.get("success"):
-        raise RuntimeError(f"the cloud gave no link for this map: {r.get('code')} {r.get('msg')}")
-    links = {k: u for k, u in (r.get("result") or {}).items()
-             if k in ("robot_map", "app_map") and isinstance(u, str) and u.startswith("https://") and u.isascii()}
-    if "robot_map" not in links:
-        raise RuntimeError("the cloud holds no robot file for this map")
-    return links
-
-
-def robot_map_number(floor):
-    """The number the robot itself gave this map: it is in the name of the file slot
-    (/tmp/mm_map_<number>_1.bin) and in the header of the map file."""
-    m = re.search(r"mm_map_(\d+)_", str(floor.get("slot") or ""))
-    if m:
-        return int(m.group(1))
-    b = floor_map_bytes(floor)
-    if not b or len(b) < 24:
-        raise ValueError("the map file of this floor is not available")
-    return parse_header(b)["map_id"]
-
-
-def use_map_tries(floor, every=False):
-    """What to send to make the robot load this floor's map, the most likely first, as
-    [{"id", "url", "flag", "what"}]; `what` is for the log and has no link in it.
-
-    Tuya's own panel sends a `mapId` that is not the `id` of the cloud record (it uses that
-    one to delete a map), so the robot's own number goes first. Sending the record id with
-    robot_map and without the flag is left out: an XU2000 answered "done" to it and still
-    had no map. `every` adds the guesses that are only fit for a robot without any map,
-    where a wrong file can't damage one."""
-    links = _map_links(floor)
-    number, record = robot_map_number(floor), floor["id"]
-    order = [(number, "robot_map", False), (number, "robot_map", True)]
-    if every:
-        order += [(number, "app_map", False), (number, "app_map", True), (record, "robot_map", True),
-                  (record, "app_map", False), (record, "app_map", True)]
-    return [{"id": i, "url": links[f], "flag": flag, "what": f"id {i}, {f}{', flag' if flag else ''}"}
-            for i, f, flag in order if f in links]
-
-
-def floor_overlays(floor):
-    """The zones and walls stored with a floor's map (frames.overlays shape); a map
-    without any gives empty lists. ValueError when there is no readable map file."""
-    import frames
-    b = floor_map_bytes(floor)
-    if not b or len(b) < 24:
-        raise ValueError("the map file of this floor is not available")
-    ov = frames.overlays(split_robot_map(b)[1])
-    return {k: ov.get(k) or [] for k in ("zones", "walls")}
 
 
 PIN_FILE = os.path.join(ROOT, "maps", "active_pin.json")
