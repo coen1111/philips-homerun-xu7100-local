@@ -24,6 +24,8 @@
 		onrenamefloor = async (_id: number, _name: string) => false,
 		ondeletefloor = async (_id: number) => false,
 		onrestorefloor = (_id: number) => {},
+		onusefloor = async (_id: number) => false,
+		connected = false,
 		activeFloorName = null,
 		onsaveoverlays = async (_zones: Zone[], _walls: Wall[], _floor: number | null) => false,
 		onsuggestion = (_id: string, _action: 'apply' | 'dismiss') => {}
@@ -44,6 +46,8 @@
 		onrenamefloor?: (id: number, name: string) => Promise<boolean>;
 		ondeletefloor?: (id: number) => Promise<boolean>;
 		onrestorefloor?: (id: number) => void;
+		onusefloor?: (id: number) => Promise<boolean>;
+		connected?: boolean;
 		activeFloorName?: string | null;
 		onsaveoverlays?: (zones: Zone[], walls: Wall[], floor: number | null) => Promise<boolean>;
 		onsuggestion?: (id: string, action: 'apply' | 'dismiss') => void;
@@ -345,22 +349,32 @@
 		splitting != null || dragDraws || cornerTaps ? 'crosshair' : zoom > 1 || (editing && tool === 'move') ? 'grab' : 'default'
 	);
 
-	// ---- the maps (floors): rename, delete ----
+	// ---- the maps (floors): rename, put on the robot, delete ----
 	let managing = $state(false);
 	let nameDraft = $state('');
 	let confirmDelete = $state(false);
+	let confirmUse = $state(false);
+	let sendingMap = $state(false);
 	let busyFloor = $state(false);
 	const shownFloor = $derived(floors.find((f) => f.id === floorId) ?? null);
 	const shownName = $derived(shownFloor?.name ?? '');
 	$effect(() => {
 		nameDraft = shownName;
 		confirmDelete = false;
+		confirmUse = false;
 	});
 	const robotOnShown = $derived(!!vec?.active);
 	async function renameFloor() {
 		if (!shownFloor || busyFloor || !nameDraft.trim()) return;
 		busyFloor = true;
 		try { await onrenamefloor(shownFloor.id, nameDraft.trim()); } finally { busyFloor = false; }
+	}
+	async function putOnRobot() {
+		if (!shownFloor || busyFloor) return;
+		busyFloor = sendingMap = true;
+		try {
+			if (await onusefloor(shownFloor.id)) managing = false;
+		} finally { busyFloor = sendingMap = false; confirmUse = false; }
 	}
 	async function deleteFloor() {
 		if (!shownFloor || busyFloor) return;
@@ -439,7 +453,7 @@
 			</div>
 		</div>
 
-		{#if floors.length > 1 || hiddenFloors.length}
+		{#if floors.length || hiddenFloors.length}
 			<div class="flex flex-wrap items-center gap-1 text-xs" role="tablist" aria-label="Floor">
 				<span class="mr-1 text-muted-foreground">Floor</span>
 				{#each floors as f (f.id)}
@@ -450,7 +464,7 @@
 						onclick={() => f.id !== floorId && onfloor(f.id)}>{f.name}</button>
 				{/each}
 				<button class="ml-1 flex items-center gap-1 rounded-full px-2.5 py-1 ring-1 ring-border hover:bg-secondary"
-					aria-expanded={managing} title="Rename or delete a map" onclick={() => (managing = !managing)}>
+					aria-expanded={managing} title="Rename a map, put it on the robot, or delete it" onclick={() => (managing = !managing)}>
 					<Settings2 class="size-3.5" /> Maps
 				</button>
 			</div>
@@ -466,9 +480,27 @@
 								disabled={busyFloor || !nameDraft.trim() || nameDraft.trim() === shownName}>Rename</button>
 						</form>
 						<div class="flex flex-wrap items-center gap-2">
+							{#if !confirmUse}
+								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary disabled:opacity-40"
+									disabled={busyFloor || !connected} onclick={() => { confirmUse = true; confirmDelete = false; }}>
+									Put this map on the robot…</button>
+								{#if !connected}
+									<span class="text-muted-foreground">The robot is not connected.</span>
+								{:else if robotOnShown}
+									<span class="text-muted-foreground">The robot already uses this map.</span>
+								{/if}
+							{:else}
+								<span>Is the robot on “{shownFloor.name}” now? This replaces the map it has loaded.</span>
+								<button class="rounded-full bg-primary px-3 py-1 text-primary-foreground disabled:opacity-50" disabled={busyFloor} onclick={putOnRobot}>
+									{sendingMap ? 'Sending… (up to a minute)' : 'Yes, put it on the robot'}</button>
+								<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" disabled={busyFloor}
+									onclick={() => (confirmUse = false)}>Cancel</button>
+							{/if}
+						</div>
+						<div class="flex flex-wrap items-center gap-2">
 							{#if !confirmDelete}
 								<button class="rounded-full px-3 py-1 text-red-400 ring-1 ring-red-400/40 hover:bg-red-400/10 disabled:opacity-40"
-									disabled={busyFloor || robotOnShown || floors.length < 2} onclick={() => (confirmDelete = true)}>
+									disabled={busyFloor || robotOnShown || floors.length < 2} onclick={() => { confirmDelete = true; confirmUse = false; }}>
 									Delete this map…</button>
 								{#if robotOnShown}
 									<span class="text-muted-foreground">The robot is on this map: show another floor to delete it.</span>
@@ -522,6 +554,9 @@
 						<button class="rounded-full px-3 py-1 ring-1 ring-border hover:bg-secondary" onclick={startEdit}>Edit zones and walls</button>
 					{:else if activeFloorName}
 						<span class="text-muted-foreground">The robot is on {activeFloorName}; zones can be edited on that floor.</span>
+					{:else if connected && floors.length}
+						<span class="text-muted-foreground">The app can't tell which map the robot has, so zones can't be edited yet.
+							If this is the floor the robot is on, choose Maps, then “Put this map on the robot”.</span>
 					{/if}
 				</div>
 			{:else}

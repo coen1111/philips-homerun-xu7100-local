@@ -649,6 +649,71 @@ def api_floors_restore():
     return jsonify({"ok": True})
 
 
+@app.post("/api/floors/use")
+def api_floors_use():
+    """Put a stored map on the robot: body {"id": record id, "confirm": true}. The robot
+    downloads it from the Tuya cloud and it replaces the map the robot has loaded now, so
+    it must be the map of the floor the robot stands on (the app can't check that). Zones
+    and walls stored with the map are sent along when the robot doesn't have them after
+    loading. Refused while a job runs; 503 while the robot is not connected.
+    -> {"ok", "zones": "loaded" (came with the map) | "sent" | "missing"}"""
+    b = _json_object()
+    if b.get("confirm") is not True:
+        return jsonify({"ok": False, "error": "confirm that the robot may replace its map"}), 400
+    from stored_map import (floors, floor_overlays, invalidate_floors, pin_active_floor, robot_map_link,
+                            same_overlays)
+    try:
+        invalidate_floors()
+        floor = next((f for f in floors() if f["id"] == b.get("id")), None)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"the list of maps is not available ({type(e).__name__})"}), 502
+    if floor is None:
+        return jsonify({"ok": False, "error": "unknown map"}), 404
+    offline = _offline_reply("the map can't be sent")
+    if offline:
+        return offline
+    try:
+        wanted = floor_overlays(floor)
+        link = robot_map_link(floor)
+    except (RuntimeError, ValueError) as e:   # our own sentences, without the link
+        return jsonify({"ok": False, "error": str(e)}), 502
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"the map could not be read from the cloud ({type(e).__name__})"}), 502
+    try:
+        with _idle_robot():
+            res = controller.use_map(floor["id"], link, wanted)
+            print(f"[maps] use map {floor['id']}: ok={res['ok']} answer={res['answer']} layout={res['layout']}",
+                  flush=True)
+            zones = "missing"
+            if res["ok"]:
+                controller.query_overlays()
+                time.sleep(OVERLAY_SETTLE_S)
+                live = controller.live_overlays()
+                if live.get("zones") is not None and live.get("walls") is not None and same_overlays(wanted, live):
+                    zones = "loaded"
+                else:
+                    try:
+                        sent = controller.set_overlays(zones=wanted["zones"], walls=wanted["walls"])
+                        zones = "sent" if sent and all(sent.values()) else "missing"
+                    except Exception as e:   # the map itself is on the robot: say so
+                        print(f"[maps] zones not sent: {type(e).__name__}", flush=True)
+                # the robot said it is on this map: remember it, also when maps look alike
+                try:
+                    pin_active_floor(floor["id"], controller.live_overlays())
+                except OSError:
+                    pass
+    except RobotBusy as e:
+        return jsonify({"ok": False, "error": str(e)}), 409
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"the robot did not take the map ({type(e).__name__})"}), 502
+    finally:
+        _forget_map_views()
+    if not res["ok"]:
+        why = "the robot refused the map" if res["answer"] is False else "the robot did not answer"
+        return jsonify({"ok": False, "error": why + "; nothing was changed as far as the app can tell"}), 502
+    return jsonify({"ok": True, "zones": zones})
+
+
 MAX_ZONE_CORNERS = 12   # a round shape is drawn with 12; a rectangle has 4
 MIN_WALL_PX = 2
 

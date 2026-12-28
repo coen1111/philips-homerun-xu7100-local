@@ -3,7 +3,7 @@
 	import { toast } from 'svelte-sonner';
 	import {
 		api, diagnostics, startMapping, drive, toggle, setVolume,
-		mapVector, floors as getFloors, selectFloor, renameFloor, deleteFloor, restoreFloor, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
+		mapVector, floors as getFloors, selectFloor, renameFloor, deleteFloor, restoreFloor, useFloor, saveOverlays, decideSuggestion, cleanRooms, renameRoom, mergeRooms, unmergeRoom, splitRoom, unsplitRoom, roomAttrs, emptyBin,
 		type RobotState, type MapMeta, type Diagnostics, type Floor, type HiddenFloor, type FloorChange
 	} from '$lib/api';
 	import { area, dur } from '$lib/format';
@@ -76,6 +76,15 @@
 		const r = await restoreFloor(id).catch(() => ({ ok: false, error: 'backend unreachable' }) as FloorChange);
 		if (!r.ok) toast.error(r.error ?? 'Not restored'); else toast('Map shown again');
 		await loadFloors();
+	}
+	async function doUseFloor(id: number) {
+		const r = await useFloor(id).catch(() => ({ ok: false, error: 'backend unreachable', zones: undefined }));
+		if (!r.ok) toast.error(`The map is not on the robot: ${r.error ?? 'unknown error'}`, { duration: 12000 });
+		else if (r.zones === 'missing') toast.warning('The robot loaded the map, but did not confirm its no-go zones and walls. Check them on the map and save them again.', { duration: 12000 });
+		else toast.success('The robot loaded the map, with its no-go zones and walls');
+		await loadFloors();
+		await reloadVector(true);
+		return !!r.ok;
 	}
 	async function doSaveOverlays(zones: any[], walls: any[], floor: number | null) {
 		if (floor == null) return false;
@@ -328,6 +337,7 @@
 					</div>
 					<MapView {vec} bind:selected floors={floorList} {floorId} onfloor={switchFloor}
 						{hiddenFloors} onrenamefloor={doRenameFloor} ondeletefloor={doDeleteFloor} onrestorefloor={doRestoreFloor}
+						onusefloor={doUseFloor} connected={!!s?.connected}
 						{activeFloorName} onsaveoverlays={doSaveOverlays} onsuggestion={doSuggestion}
 						onrename={ctxRename} onmerge={ctxMerge} onunmerge={doUnmerge}
 						onsplit={ctxSplit} onunsplit={ctxUnsplit} oncleanroom={ctxCleanRoom} />
